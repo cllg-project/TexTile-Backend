@@ -106,7 +106,7 @@ class DiskPrerenderedCacheClass:
         path.parent.mkdir(parents=True, exist_ok=True)
         try:
             with open(path, "w", encoding="utf-8") as f:
-                json.dump({"content": content}, f)
+                json.dump({"content": content}, f, ensure_ascii=False)
             if self.verbose:
                 print(f"💾 SAVED TO DISK CACHE: {identifier}/{ref} ({media}) - {len(content)} chars")
         except IOError as e:
