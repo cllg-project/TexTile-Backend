@@ -44,6 +44,7 @@ default_db_path = os.path.join(basedir, 'app.db')
 db_path = os.environ.get('DATABASE_PATH', default_db_path)
 app.config['SQLALCHEMY_DATABASE_URI'] = f'sqlite:///{db_path}'
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
+app.config['SQLALCHEMY_ENGINE_OPTIONS'] = {'connect_args': {'timeout': int(os.environ.get('DATABASE_TIMEOUT', '30'))}}
 
 # Importing our customization
 from .search_routes import add_search_routes
@@ -60,6 +61,9 @@ apply_db_changes(db)
 
 db.init_app(app)
 register_cli(app)
+
+from .ingestion import init_app as init_ingestion
+init_ingestion(app)
 add_search_routes(app)
 change_document_route(app, media_transformer)
 change_collection_route(app, media_types=sorted(list(media_transformer.supported_media_types)))

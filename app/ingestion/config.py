@@ -1,0 +1,63 @@
+import os
+
+from ..constants import basedir
+
+ASSETS = os.path.join(basedir, "assets")
+
+
+def data_dir() -> str:
+    return os.path.abspath(os.getenv("INGEST_DIR") or os.path.join(basedir, "var", "ingest"))
+
+
+def path(*parts: str) -> str:
+    return os.path.join(data_dir(), *parts)
+
+
+def rng_path() -> str:
+    return os.getenv("INGEST_RNG") or os.path.join(ASSETS, "schema", "cllg-tei.rng")
+
+
+def sch_path() -> str:
+    return os.getenv("INGEST_SCH") or os.path.join(ASSETS, "schema", "cllg-tei.sch")
+
+
+def html_xsl() -> str:
+    from ..transformation import media_transformer
+    return media_transformer.xslts["html"]
+
+
+TEXT_XSL = os.path.join(ASSETS, "xslt", "tei-to-text.xsl")
+ELASTIC_XSL = os.path.join(ASSETS, "xslt", "tei-to-elastic.xsl")
+SCHXSLT = os.path.join(ASSETS, "schxslt", "pipeline-for-svrl.xsl")
+MAPPING = os.path.join(ASSETS, "elastic", "chunks.json")
+
+ROOT_ID = os.getenv("INGEST_ROOT_ID", "root")
+ROOT_TITLE = os.getenv("INGEST_ROOT_TITLE", "Biblissima Textes")
+
+CHUNKS_INDEX = os.getenv("ELASTICSEARCH_CHUNKS_INDEX", "chunks")
+
+KINDS = ("internal", "partner", "external")
+LANGS = {"la": "lat"}
+OUTPUT_VERSION = "1"
+
+
+def workers() -> int:
+    return max(0, int(os.getenv("INGEST_WORKERS", "4")))
+
+
+def text_timeout() -> int:
+    return max(0, int(os.getenv("INGEST_TEXT_TIMEOUT", "900")))
+
+
+def token() -> str:
+    return os.getenv("INGEST_TOKEN", "")
+
+
+def lemma_python() -> str:
+    return os.getenv("LEMMA_PYTHON", "")
+
+
+def lemma_models() -> dict:
+    raw = os.getenv("LEMMA_MODELS", "grc=grc,lat=lasla,fro=fro")
+    pairs = (item.split("=", 1) for item in raw.split(",") if "=" in item)
+    return {lang.strip(): model.strip() for lang, model in pairs}

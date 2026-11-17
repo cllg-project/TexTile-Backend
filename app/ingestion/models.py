@@ -1,0 +1,132 @@
+from datetime import datetime, timezone
+
+from dapytains.app.database import db, JSONEncoded
+
+
+class JSON(JSONEncoded):
+    cache_ok = True
+
+
+def now() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+class Corpus(db.Model):
+    __tablename__ = "ingest_corpus"
+
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String, nullable=False, unique=True)
+    kind = db.Column(db.String, nullable=False, default="internal")
+    source = db.Column(db.String, nullable=False)
+    ref = db.Column(db.String)
+    catalog = db.Column(db.String, nullable=False)
+    only = db.Column(db.String)
+    xsl = db.Column(JSON)
+    params = db.Column(JSON)
+    rank = db.Column(db.Integer, nullable=False, default=0)
+    commit = db.Column(db.String)
+    root = db.Column(db.String)
+    created = db.Column(db.DateTime, default=now)
+    updated = db.Column(db.DateTime, default=now, onupdate=now)
+
+    def json(self) -> dict:
+        return {
+            "name": self.name, "kind": self.kind, "source": self.source, "ref": self.ref,
+            "catalog": self.catalog, "only": self.only, "xsl": self.xsl or [], "params": self.params or {},
+            "rank": self.rank, "commit": self.commit, "root": self.root,
+            "updated": self.updated.isoformat() if self.updated else None,
+        }
+
+
+class Text(db.Model):
+    __tablename__ = "ingest_text"
+    __table_args__ = (db.UniqueConstraint("corpus_id", "identifier"),)
+
+    id = db.Column(db.Integer, primary_key=True)
+    corpus_id = db.Column(db.Integer, db.ForeignKey("ingest_corpus.id"), nullable=False, index=True)
+    identifier = db.Column(db.String, nullable=False, index=True)
+    path = db.Column(db.String, nullable=False)
+    sha = db.Column(db.String)
+    status = db.Column(db.String, nullable=False, default="new")
+    messages = db.Column(JSON)
+    checked = db.Column(db.String)
+    state = db.Column(db.String)
+    stored = db.Column(db.String)
+    derived = db.Column(db.String)
+    stopped = db.Column(db.String)
+    meta = db.Column(db.String)
+    indexed = db.Column(db.String)
+    lemmas = db.Column(db.String)
+    lang = db.Column(db.String)
+    chunks = db.Column(JSON)
+    updated = db.Column(db.DateTime, default=now, onupdate=now)
+
+    def json(self) -> dict:
+        return {
+            "identifier": self.identifier, "path": self.path, "status": self.status,
+            "messages": self.messages or [], "live": self.state is not None,
+            "indexed": self.state is not None and self.indexed == self.derived and self.derived is not None,
+            "lang": self.lang, "chunks": len(self.chunks or []),
+            "updated": self.updated.isoformat() if self.updated else None,
+        }
+
+
+class NodeSource(db.Model):
+    __tablename__ = "ingest_node"
+    __table_args__ = (db.UniqueConstraint("corpus_id", "collection_id"),)
+
+    id = db.Column(db.Integer, primary_key=True)
+    corpus_id = db.Column(db.Integer, db.ForeignKey("ingest_corpus.id"), nullable=False, index=True)
+    collection_id = db.Column(db.Integer, db.ForeignKey("collections.id"), nullable=False, index=True)
+    data = db.Column(JSON, nullable=False)
+
+
+class LinkSource(db.Model):
+    __tablename__ = "ingest_link"
+
+    corpus_id = db.Column(db.Integer, db.ForeignKey("ingest_corpus.id"), primary_key=True)
+    parent_id = db.Column(db.Integer, db.ForeignKey("collections.id"), primary_key=True)
+    child_id = db.Column(db.Integer, db.ForeignKey("collections.id"), primary_key=True)
+
+
+class Title(db.Model):
+    __tablename__ = "ingest_title"
+
+    collection_id = db.Column(db.Integer, db.ForeignKey("collections.id"), primary_key=True)
+    title = db.Column(db.String, nullable=False)
+
+
+class Job(db.Model):
+    __tablename__ = "ingest_job"
+
+    id = db.Column(db.Integer, primary_key=True)
+    corpus = db.Column(db.String, index=True)
+    action = db.Column(db.String, nullable=False, default="run")
+    options = db.Column(JSON)
+    status = db.Column(db.String, nullable=False, default="queued", index=True)
+    step = db.Column(db.String)
+    done = db.Column(db.Integer, default=0)
+    total = db.Column(db.Integer, default=0)
+    report = db.Column(JSON)
+    error = db.Column(db.Text)
+    created = db.Column(db.DateTime, default=now)
+    started = db.Column(db.DateTime)
+    stepped = db.Column(db.DateTime)
+    moved = db.Column(db.DateTime)
+    finished = db.Column(db.DateTime)
+
+    def json(self, full: bool = False) -> dict:
+        from .progress import progress
+
+        data = {
+            "id": self.id, "corpus": self.corpus, "action": self.action, "status": self.status,
+            "step": self.step, "done": self.done or 0, "total": self.total or 0, "error": self.error,
+            "created": self.created.isoformat() if self.created else None,
+            "started": self.started.isoformat() if self.started else None,
+            "finished": self.finished.isoformat() if self.finished else None,
+            **progress(self, now()),
+        }
+        if full:
+            data["options"] = self.options or {}
+            data["report"] = self.report or {}
+        return data
