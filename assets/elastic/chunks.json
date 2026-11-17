@@ -1,0 +1,128 @@
+{
+  "settings": {
+    "number_of_shards": 1,
+    "number_of_replicas": 0,
+    "analysis": {
+      "analyzer": {
+        "grc_exact": {
+          "tokenizer": "standard",
+          "filter": ["icu_normalizer", "lowercase"]
+        },
+        "grc_folded": {
+          "tokenizer": "standard",
+          "filter": ["icu_normalizer", "lowercase", "icu_folding"]
+        },
+        "grc_stem": {
+          "tokenizer": "standard",
+          "filter": ["icu_normalizer", "lowercase", "icu_folding", "grc_prefix"]
+        },
+        "stacked": {"tokenizer": "whitespace", "filter": ["stack", "lowercase", "icu_folding"]},
+        "stacked_query": {"tokenizer": "whitespace", "filter": ["trim_punct", "lowercase", "icu_folding"]}
+      },
+      "filter": {
+        "grc_prefix": {"type": "truncate", "length": 5},
+        "form_part": {"type": "pattern_replace", "pattern": "^([^|]*)\\|.*$", "replacement": "$1"},
+        "lemma_part": {"type": "pattern_replace", "pattern": "^[^|]*\\|([^|]*)\\|.*$", "replacement": "L_$1"},
+        "pos_part": {"type": "pattern_replace", "pattern": "^[^|]*\\|[^|]*\\|([^|]*)\\|.*$", "replacement": "P_$1"},
+        "ref_part": {"type": "pattern_replace", "pattern": "^[^|]*\\|[^|]*\\|[^|]*\\|(.*)$", "replacement": "R_$1"},
+        "stack": {"type": "multiplexer", "filters": ["form_part", "lemma_part", "pos_part", "ref_part"], "preserve_original": false},
+        "trim_punct": {"type": "pattern_replace", "pattern": "^[\\p{P}&&[^_]]+|[\\p{P}&&[^_]]+$", "replacement": ""}
+      }
+    }
+  },
+  "mappings": {
+    "dynamic": false,
+    "properties": {
+      "id": {"type": "keyword"},
+      "urn": {"type": "keyword"},
+      "text_urn": {"type": "keyword"},
+      "ref": {"type": "keyword"},
+      "tree": {"type": "keyword"},
+      "unit": {"type": "keyword"},
+      "level": {"type": "integer"},
+      "parent_refs": {"type": "keyword"},
+      "prev": {"type": "keyword"},
+      "next": {"type": "keyword"},
+      "lang": {"type": "keyword"},
+      "corpus": {"type": "keyword"},
+      "verse": {"type": "boolean"},
+      "chars": {"type": "integer"},
+      "words": {"type": "integer"},
+      "text": {
+        "type": "text",
+        "analyzer": "grc_exact",
+        "term_vector": "with_positions_offsets",
+        "fields": {
+          "folded": {"type": "text", "analyzer": "grc_folded", "term_vector": "with_positions_offsets"},
+          "stem": {"type": "text", "analyzer": "grc_stem"}
+        }
+      },
+      "passages": {
+        "type": "nested",
+        "properties": {
+          "id": {"type": "keyword"},
+          "ref": {"type": "keyword"},
+          "unit": {"type": "keyword"},
+          "level": {"type": "integer"},
+          "parent_refs": {"type": "keyword"},
+          "prev": {"type": "keyword"},
+          "next": {"type": "keyword"},
+          "words": {"type": "integer"},
+          "text": {
+            "type": "text", "analyzer": "grc_exact",
+            "fields": {
+              "folded": {"type": "text", "analyzer": "grc_folded"},
+              "stem": {"type": "text", "analyzer": "grc_stem"}
+            }
+          },
+          "window": {
+            "type": "text", "analyzer": "grc_exact",
+            "fields": {
+              "folded": {"type": "text", "analyzer": "grc_folded"},
+              "stem": {"type": "text", "analyzer": "grc_stem"}
+            }
+          }
+        }
+      },
+      "tokens": {"type": "text", "analyzer": "stacked", "search_analyzer": "stacked_query", "term_vector": "with_positions"},
+      "annotations": {"type": "object", "enabled": false},
+      "chunk": {"properties": {
+        "start": {"type": "keyword"}, "end": {"type": "keyword"},
+        "index": {"type": "integer"}, "of": {"type": "integer"},
+        "size": {"type": "integer"}, "size_unit": {"type": "keyword"},
+        "title": {"type": "text"}, "cut_strength_after": {"type": "integer"},
+        "starts_mid_speech": {"type": "boolean"}, "speaker_at_start": {"type": "keyword"},
+        "warnings": {"type": "keyword"}
+      }},
+      "text_title": {"type": "text", "fields": {"keyword": {"type": "keyword"}}},
+      "author": {"properties": {
+        "id": {"type": "keyword"},
+        "name": {"type": "text", "fields": {"keyword": {"type": "keyword"}}},
+        "date": {"type": "keyword"},
+        "date_range": {"type": "integer_range"}
+      }},
+      "work": {"properties": {
+        "urn": {"type": "keyword"},
+        "title": {"type": "text", "fields": {"keyword": {"type": "keyword"}}},
+        "creator": {"type": "keyword"},
+        "identifiers": {"type": "keyword"},
+        "date": {"type": "keyword"},
+        "date_range": {"type": "integer_range"}
+      }},
+      "edition": {"properties": {
+        "title": {"type": "text"},
+        "editors": {"type": "keyword"},
+        "publisher": {"type": "keyword"},
+        "place": {"type": "keyword"},
+        "date": {"type": "keyword"},
+        "year": {"type": "integer"},
+        "series": {"type": "keyword"},
+        "volume": {"type": "keyword"},
+        "pages": {"type": "keyword"},
+        "sc": {"type": "keyword"},
+        "license": {"type": "keyword"},
+        "description": {"type": "text"}
+      }}
+    }
+  }
+}
