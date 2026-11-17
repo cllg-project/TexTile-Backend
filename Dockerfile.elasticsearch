@@ -1,0 +1,4 @@
+ARG ES_VERSION=8.11.0
+FROM docker.elastic.co/elasticsearch/elasticsearch:${ES_VERSION}
+
+RUN elasticsearch-plugin install --batch analysis-icu
