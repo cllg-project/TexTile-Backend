@@ -12,7 +12,8 @@ from . import config, pipeline
 from .models import Job, now
 
 
-ACTIONS = ("run", "check", "index", "lemmas", "remove")
+ACTIONS = ("run", "check", "index", "lemmas", "remove", "refresh")
+NO_BANNER = ("check", "refresh")
 
 
 class Busy(Exception):
@@ -61,6 +62,19 @@ def enqueue(corpus: Optional[str], action: str = "run", options: Optional[dict] 
     return job
 
 
+def refresh_later(nodes) -> Job:
+    nodes = sorted(set(nodes))
+    waiting = Job.query.filter_by(action="refresh", status="queued").order_by(Job.id).first()
+    if waiting is not None:
+        known = (waiting.options or {}).get("nodes")
+        if known is None:
+            return waiting
+        waiting.options = {"nodes": sorted(set(known) | set(nodes))}
+        db.session.commit()
+        return waiting
+    return enqueue(None, "refresh", {"nodes": nodes})
+
+
 def run_action(job: Job, callback) -> dict:
     options = job.options or {}
     if job.action == "run":
@@ -73,6 +87,8 @@ def run_action(job: Job, callback) -> dict:
         return pipeline.index(job.corpus, full=bool(options.get("rebuild")), workers=options.get("workers"), callback=callback)
     if job.action == "lemmas":
         return pipeline.tag(job.corpus, callback=callback, tagging=not options.get("stored"))
+    if job.action == "refresh":
+        return pipeline.refresh(options.get("nodes"), callback=callback)
     return pipeline.remove(job.corpus, callback=callback)
 
 
@@ -152,5 +168,5 @@ def status() -> dict:
     except SQLAlchemyError:
         db.session.rollback()
         return {"staging": False, "job": None, "queued": 0}
-    changing = running is not None and running.action != "check"
+    changing = running is not None and running.action not in NO_BANNER
     return {"staging": changing, "job": running.json() if running else None, "queued": queued}

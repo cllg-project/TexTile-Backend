@@ -7,6 +7,7 @@ STEPS = {
     "index": ["chunks", "index"],
     "lemmas": ["lemmas", "tokens"],
     "remove": ["catalog", "index"],
+    "refresh": ["chunks", "index"],
 }
 WEIGHTS = {"fetch": 3, "scan": 2, "validate": 10, "catalog": 5, "chunks": 60, "index": 20, "lemmas": 80, "tokens": 10}
 QUIET = 10

@@ -1,14 +1,20 @@
 import os
+import re
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 from dapytains.app.database import Collection, Navigation, db, parent_child_association
 from dapytains.metadata.xml_parser import Catalog, parse
+from lxml import etree
 from sqlalchemy import and_, delete, insert, or_, select, text
 
 from . import config
-from .models import Corpus, LinkSource, NodeSource, Title
+from .models import Corpus, Edit, LinkSource, NodeSource, ParentEdit, Title
+
+FIELD = re.compile(r"^(title|description|(dc|ext):[A-Za-z][\w.-]*)$")
+GROUPS = {"dc": "dublin_core", "ext": "extensions"}
+TEI_NS = {"t": "http://www.tei-c.org/ns/1.0"}
 
 
 class CatalogError(Exception):
@@ -62,6 +68,40 @@ def node_data(obj) -> dict:
         "description": model.description,
         "dublin_core": dict(model.dublin_core or {}),
         "extensions": dict(model.extensions or {}),
+    }
+
+
+def get_field(data: dict, name: str):
+    if name in ("title", "description"):
+        return data.get(name)
+    kind, _, term = name.partition(":")
+    return (data.get(GROUPS[kind]) or {}).get(term)
+
+
+def set_field(data: dict, name: str, value, cleared: bool = False) -> None:
+    if name in ("title", "description"):
+        data[name] = None if cleared else value
+        return
+    kind, _, term = name.partition(":")
+    group = dict(data.get(GROUPS[kind]) or {})
+    if cleared or not value:
+        group.pop(term, None)
+    else:
+        group[term] = value
+    data[GROUPS[kind]] = group
+
+
+def with_edits(data: dict, edits: Iterable[Edit]) -> dict:
+    out = {**data, "dublin_core": dict(data.get("dublin_core") or {}), "extensions": dict(data.get("extensions") or {})}
+    for edit in edits:
+        set_field(out, edit.field, edit.value, edit.cleared)
+    return out
+
+
+def current_data(collection: Collection) -> dict:
+    return {
+        "title": collection.title, "description": collection.description,
+        "dublin_core": dict(collection.dublin_core or {}), "extensions": dict(collection.extensions or {}),
     }
 
 
@@ -120,20 +160,26 @@ def resolve(collection_ids: Iterable[int]) -> int:
             if collection_id not in sources or order < sources[collection_id][0]:
                 sources[collection_id] = (order, data)
         picked = {row.collection_id: row.title for row in Title.query.filter(Title.collection_id.in_(batch))}
+        edits: Dict[int, List[Edit]] = {}
+        for edit in Edit.query.filter(Edit.collection_id.in_(batch)).order_by(Edit.field):
+            edits.setdefault(edit.collection_id, []).append(edit)
         for collection in Collection.query.filter(Collection.id.in_(batch)):
-            if collection.id not in sources:
+            current = current_data(collection)
+            if collection.id in sources:
+                data = sources[collection.id][1]
+                wanted = {
+                    "title": picked.get(collection.id) or data["title"],
+                    "description": data.get("description"),
+                    "dublin_core": data.get("dublin_core") or {},
+                    "extensions": data.get("extensions") or {},
+                }
+            elif collection.id in edits:
+                wanted = dict(current)
+                for edit in edits[collection.id]:
+                    set_field(wanted, edit.field, edit.original, edit.original is None)
+            else:
                 continue
-            data = sources[collection.id][1]
-            wanted = {
-                "title": picked.get(collection.id) or data["title"],
-                "description": data.get("description"),
-                "dublin_core": data.get("dublin_core") or {},
-                "extensions": data.get("extensions") or {},
-            }
-            current = {
-                "title": collection.title, "description": collection.description,
-                "dublin_core": collection.dublin_core or {}, "extensions": collection.extensions or {},
-            }
+            wanted = with_edits(wanted, edits.get(collection.id, []))
             if wanted != current:
                 for key, value in wanted.items():
                     setattr(collection, key, value)
@@ -160,7 +206,24 @@ def drop_collections(collection_ids: List[int]) -> None:
             parent_child_association.c.parent_id.in_(batch), parent_child_association.c.child_id.in_(batch))))
         db.session.execute(delete(LinkSource).where(or_(LinkSource.parent_id.in_(batch), LinkSource.child_id.in_(batch))))
         db.session.execute(delete(Title).where(Title.collection_id.in_(batch)))
+        db.session.execute(delete(Edit).where(Edit.collection_id.in_(batch)))
+        db.session.execute(delete(ParentEdit).where(or_(ParentEdit.parent_id.in_(batch), ParentEdit.child_id.in_(batch))))
         db.session.execute(delete(Collection).where(Collection.id.in_(batch)))
+
+
+def descendants(collection_ids: Iterable[int]) -> Set[int]:
+    children: Dict[int, List[int]] = {}
+    for parent_id, child_id in db.session.execute(
+            select(parent_child_association.c.parent_id, parent_child_association.c.child_id)):
+        children.setdefault(parent_id, []).append(child_id)
+    seen: Set[int] = set()
+    stack = list(collection_ids)
+    while stack:
+        for child in children.get(stack.pop(), []):
+            if child not in seen:
+                seen.add(child)
+                stack.append(child)
+    return seen
 
 
 def count_children() -> None:
@@ -223,9 +286,10 @@ def merge(corpus: Corpus, parsed: Optional[Parsed], texts: Dict[str, Optional[di
     if wanted != have:
         existing = set(db.session.execute(select(parent_child_association.c.parent_id, parent_child_association.c.child_id)).all())
         existing = {tuple(pair) for pair in existing}
+        moved = {(edit.parent_id, edit.child_id): edit.keep for edit in ParentEdit.query.all()}
         for parent_id, child_id in wanted - have:
             db.session.add(LinkSource(corpus_id=corpus.id, parent_id=parent_id, child_id=child_id))
-            if (parent_id, child_id) not in existing:
+            if (parent_id, child_id) not in existing and moved.get((parent_id, child_id)) is not False:
                 db.session.execute(insert(parent_child_association).values(parent_id=parent_id, child_id=child_id))
         stats["links_added"] = len(wanted - have)
         gone_links = have - wanted
@@ -234,7 +298,7 @@ def merge(corpus: Corpus, parsed: Optional[Parsed], texts: Dict[str, Optional[di
             for parent_id, child_id in gone_links:
                 db.session.execute(delete(LinkSource).where(and_(
                     LinkSource.corpus_id == corpus.id, LinkSource.parent_id == parent_id, LinkSource.child_id == child_id)))
-                if (parent_id, child_id) not in others:
+                if (parent_id, child_id) not in others and not moved.get((parent_id, child_id)):
                     db.session.execute(delete(parent_child_association).where(and_(
                         parent_child_association.c.parent_id == parent_id, parent_child_association.c.child_id == child_id)))
             stats["links_removed"] = len(gone_links)
@@ -298,6 +362,7 @@ def pick_title(identifier: str, title: Optional[str]) -> Collection:
     if collection is None:
         raise CatalogError(f"unknown collection: {identifier}")
     Title.query.filter_by(collection_id=collection.id).delete()
+    Edit.query.filter_by(collection_id=collection.id, field="title").delete()
     if title:
         db.session.add(Title(collection_id=collection.id, title=title))
     db.session.flush()
@@ -323,3 +388,52 @@ def unlisted(parsed: Parsed, limit: int = 50) -> List[str]:
         if len(found) >= limit:
             break
     return found[:limit]
+
+
+def tei_info(path: str) -> Optional[dict]:
+    try:
+        root = etree.parse(path).getroot()
+    except (etree.XMLSyntaxError, OSError):
+        return None
+    if etree.QName(root).localname != "TEI":
+        return None
+
+    def first(query: str) -> str:
+        return " ".join(str(root.xpath(f"string({query})", namespaces=TEI_NS)).split())
+
+    edition = first("t:text/t:body/t:div[@type='edition'][1]/@n")
+    found = edition if ":" in edition else ""
+    found = found or first("@xml:id") or first(
+        "t:teiHeader/t:fileDesc/t:publicationStmt/t:idno[@type='urn' or @type='URN' or @type='uri' or @type='URI'][1]")
+    return {
+        "id": found, "title": first("t:teiHeader/t:fileDesc/t:titleStmt/t:title[1]"),
+        "author": first("t:teiHeader/t:fileDesc/t:titleStmt/t:author[1]"),
+    }
+
+
+def generate(folder: str, name: str) -> str:
+    root = etree.Element("collection", identifier=f"corpus:{name}")
+    etree.SubElement(root, "title").text = name
+    members = etree.SubElement(root, "members")
+    seen: Set[str] = set()
+    for current, folders, files in os.walk(folder):
+        folders[:] = sorted(item for item in folders if not item.startswith(".") and item != "__MACOSX")
+        for filename in sorted(files):
+            path = os.path.join(current, filename)
+            if not filename.lower().endswith(".xml") or filename.startswith("."):
+                continue
+            info = tei_info(path)
+            if info is None:
+                continue
+            relative = os.path.splitext(os.path.relpath(path, folder))[0].replace(os.sep, "/")
+            identifier = info["id"] if info["id"] and info["id"] not in seen else f"{name}:{relative}"
+            seen.add(identifier)
+            item = etree.SubElement(members, "resource", identifier=identifier, filepath=os.path.abspath(path))
+            etree.SubElement(item, "title").text = info["title"] or os.path.basename(relative)
+            if info["author"]:
+                core = etree.SubElement(item, "dublinCore")
+                etree.SubElement(core, "{http://purl.org/dc/terms/}creator").text = info["author"]
+    target = config.path("catalogs", f"{name}.xml")
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    etree.ElementTree(root).write(target, encoding="UTF-8", xml_declaration=True, pretty_print=True)
+    return target

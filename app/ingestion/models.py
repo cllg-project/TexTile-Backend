@@ -96,6 +96,26 @@ class Title(db.Model):
     title = db.Column(db.String, nullable=False)
 
 
+class Edit(db.Model):
+    __tablename__ = "ingest_edit"
+
+    collection_id = db.Column(db.Integer, db.ForeignKey("collections.id"), primary_key=True)
+    field = db.Column(db.String, primary_key=True)
+    value = db.Column(JSON)
+    cleared = db.Column(db.Boolean, nullable=False, default=False)
+    original = db.Column(JSON)
+    updated = db.Column(db.DateTime, default=now, onupdate=now)
+
+
+class ParentEdit(db.Model):
+    __tablename__ = "ingest_parent"
+
+    child_id = db.Column(db.Integer, db.ForeignKey("collections.id"), primary_key=True)
+    parent_id = db.Column(db.Integer, db.ForeignKey("collections.id"), primary_key=True)
+    keep = db.Column(db.Boolean, nullable=False, default=True)
+    updated = db.Column(db.DateTime, default=now, onupdate=now)
+
+
 class Job(db.Model):
     __tablename__ = "ingest_job"
 
