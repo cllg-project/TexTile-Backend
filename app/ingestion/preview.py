@@ -14,7 +14,7 @@ LOCK = threading.Lock()
 
 
 def corpus_folder(corpus: Corpus) -> str:
-    if sources.is_url(corpus.source):
+    if sources.is_url(corpus.source) or corpus.source == config.UPLOAD:
         return config.path("sources", corpus.name)
     return os.path.abspath(os.path.expanduser(corpus.source))
 
@@ -44,6 +44,7 @@ def preview(path: str, corpus: Optional[Corpus] = None, chunks: int = 2) -> dict
             "identifier": os.path.basename(path), "source": path, "target": target, "xsl": xsl,
             "params": (corpus.params or {}) if corpus is not None else {}, "keep": True,
             "rng": config.rng_path(), "sch": config.sch_path(), "timeout": config.text_timeout(),
+            "auto_cite": config.auto_cite_words(),
         })
         out = {
             "file": os.path.basename(path), "status": result["status"], "messages": result["messages"],

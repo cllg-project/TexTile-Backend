@@ -39,6 +39,7 @@ CHUNKS_INDEX = os.getenv("ELASTICSEARCH_CHUNKS_INDEX", "chunks")
 KINDS = ("internal", "partner", "external")
 LANGS = {"la": "lat"}
 OUTPUT_VERSION = "1"
+UPLOAD = "upload"
 
 
 def workers() -> int:
@@ -51,6 +52,18 @@ def text_timeout() -> int:
 
 def token() -> str:
     return os.getenv("INGEST_TOKEN", "")
+
+
+def auto_cite_words() -> int:
+    return max(0, int(os.getenv("INGEST_AUTO_CITE_WORDS", "5000")))
+
+
+def max_zip() -> int:
+    return max(1, int(os.getenv("INGEST_MAX_ZIP_MB", "1024"))) * 1024 * 1024
+
+
+def max_unzipped() -> int:
+    return max(1, int(os.getenv("INGEST_MAX_UNZIPPED_MB", "4096"))) * 1024 * 1024
 
 
 def lemma_python() -> str:

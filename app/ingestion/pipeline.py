@@ -73,12 +73,14 @@ def save_corpus(name: str, source: str, catalog_path: str, kind: str = "internal
         raise IngestError(f"kind must be one of {', '.join(config.KINDS)}")
     if not name or not name.replace("-", "").replace("_", "").isalnum():
         raise IngestError("the corpus name can only have letters, digits, - and _")
+    if source == config.UPLOAD and ref:
+        raise IngestError("a ref needs a git url as source, an uploaded zip has none")
     corpus = Corpus.query.filter_by(name=name).first()
     if corpus is None:
         if rank is None:
             rank = (db.session.query(db.func.max(Corpus.rank)).scalar() or 0) + 10
         corpus = Corpus(name=name)
-    corpus.source, corpus.catalog, corpus.kind, corpus.ref = source, catalog_path, kind, ref or None
+    corpus.source, corpus.catalog, corpus.kind, corpus.ref = source, catalog_path or "", kind, ref or None
     corpus.xsl, corpus.params, corpus.only = list(xsl or []), dict(params or {}), only or None
     if rank is not None:
         corpus.rank = rank
@@ -145,7 +147,8 @@ def restamp(path: str, base: dict) -> None:
 
 def scan(corpus: Corpus, folder: str, parsed: catalog.Parsed, force: bool, report: dict):
     xsl = stylesheet_paths(corpus, folder)
-    tei_key = files_sha([*xsl, config.rng_path(), config.sch_path()], extra=corpus.params or {})
+    cite = config.auto_cite_words()
+    tei_key = files_sha([*xsl, config.rng_path(), config.sch_path()], extra={**(corpus.params or {}), "auto cite": cite})
     rows = {row.identifier: row for row in Text.query.filter_by(corpus_id=corpus.id)}
     owned = catalog.owners(parsed.resources, corpus)
     jobs, counts = [], Counter()
@@ -176,7 +179,7 @@ def scan(corpus: Corpus, folder: str, parsed: catalog.Parsed, force: bool, repor
             "identifier": identifier, "source": obj.filepath, "path": relative, "sha": sha, "key": key, "change": change,
             "target": config.path("tei", corpus.name, key[:2], key[:16], os.path.basename(obj.filepath)),
             "xsl": xsl, "params": corpus.params or {}, "rng": config.rng_path(), "sch": config.sch_path(),
-            "timeout": config.text_timeout(),
+            "timeout": config.text_timeout(), "auto_cite": cite,
         })
     report["texts"] = dict(counts, total=len(parsed.resources))
     return rows, jobs
@@ -235,16 +238,36 @@ def apply(corpus: Corpus, parsed: catalog.Parsed, rows: Dict[str, Text], jobs: L
     return changed
 
 
+def roots() -> set:
+    return {item.root for item in Corpus.query.all() if item.root} | {config.ROOT_ID}
+
+
+def stamp(rows: Iterable[Text], corpora: Dict[int, Corpus]) -> int:
+    tops, count = roots(), 0
+    for row in rows:
+        collection = Collection.query.filter_by(identifier=row.identifier).first()
+        target = docs_path(corpora[row.corpus_id], row.identifier)
+        if collection is None or not os.path.isfile(target):
+            continue
+        base = metadata.base(collection, corpora[row.corpus_id].name, tops)
+        meta = combine(json.dumps(base, sort_keys=True))
+        if row.meta != meta:
+            restamp(target, base)
+            row.meta, row.indexed = meta, None
+            count += 1
+    return count
+
+
 def derive(corpora: List[Corpus], workers: int, tracker: Tracker, report: dict, force: bool = False) -> None:
     out_key, limit = output_key(), str(config.text_timeout())
-    roots = {item.root for item in Corpus.query.all() if item.root} | {config.ROOT_ID}
+    tops = roots()
     jobs, keys, rows, counts = [], {}, {}, Counter()
     for corpus in corpora:
         for row in Text.query.filter(Text.corpus_id == corpus.id, Text.state.isnot(None)):
             collection = Collection.query.filter_by(identifier=row.identifier).first()
             if collection is None:
                 continue
-            base = metadata.base(collection, corpus.name, roots)
+            base = metadata.base(collection, corpus.name, tops)
             key, meta = combine(row.state, out_key), combine(json.dumps(base, sort_keys=True))
             target = docs_path(corpus, row.identifier)
             if row.derived == key and os.path.isfile(target) and not force:
@@ -408,7 +431,8 @@ def lemmatise(corpus: Optional[Corpus], tracker: Tracker, report: dict, index: b
 
 
 def read_catalog(corpus: Corpus, folder: str, report: dict) -> catalog.Parsed:
-    parsed = catalog.read(os.path.join(folder, corpus.catalog))
+    path = os.path.join(folder, corpus.catalog) if corpus.catalog else catalog.generate(folder, corpus.name)
+    parsed = catalog.read(path)
     report["unlisted"] = [os.path.relpath(path, folder) for path in catalog.unlisted(parsed)]
     if corpus.only:
         parsed.keep_texts(lambda obj: bool(obj.filepath) and fnmatch.fnmatch(os.path.relpath(obj.filepath, folder), corpus.only))
@@ -529,6 +553,34 @@ def index(name: Optional[str] = None, full: bool = False, workers: Optional[int]
     return report
 
 
+def below(identifiers: Iterable[str]) -> set:
+    ids = dict(db.session.execute(db.select(Collection.identifier, Collection.id)).all())
+    start = {ids[item] for item in identifiers if item in ids}
+    keep = catalog.descendants(start) | start
+    return {identifier for identifier, key in ids.items() if key in keep}
+
+
+def refresh(nodes: Optional[List[str]] = None, callback: Optional[Callable[[str, int, int], None]] = None) -> dict:
+    report: dict = {"corpus": None, "errors": [], "seconds": {}}
+    tracker = Tracker(callback, report)
+    started = time.time()
+    tracker.step("chunks")
+    corpora = corpus_names()
+    wanted = below(nodes) if nodes else None
+    rows = [row for row in pending_rows() if wanted is None or row.identifier in wanted]
+    report["chunks"] = {"texts": len(rows), "restamped": stamp(rows, corpora)}
+    db.session.commit()
+    report["seconds"]["chunks"] = round(time.time() - started, 1)
+    started = time.time()
+    try:
+        push(None, tracker, report)
+    except Exception as error:
+        db.session.rollback()
+        report["errors"].append(f"index: {type(error).__name__}: {str(error)[:300]}")
+    report["seconds"]["index"] = round(time.time() - started, 1)
+    return report
+
+
 def tag(name: Optional[str] = None, callback: Optional[Callable[[str, int, int], None]] = None, tagging: bool = True) -> dict:
     report: dict = {"corpus": name, "errors": [], "seconds": {}}
     started = time.time()
@@ -556,6 +608,9 @@ def remove(name: str, callback: Optional[Callable[[str, int, int], None]] = None
     db.session.commit()
     for folder in (config.path("tei", name), config.path("chunks", name), config.path("sources", name)):
         shutil.rmtree(folder, ignore_errors=True)
+    for path in (sources.zip_path(name), sources.zip_path(name) + ".sha", config.path("catalogs", f"{name}.xml")):
+        if os.path.exists(path):
+            os.remove(path)
     return report
 
 
@@ -575,10 +630,19 @@ def last_check(corpus: Corpus) -> Optional[dict]:
     return None
 
 
+def uploaded(corpus: Corpus) -> Optional[dict]:
+    path = sources.zip_path(corpus.name)
+    if corpus.source != config.UPLOAD or not os.path.isfile(path):
+        return None
+    sha = sources.zip_sha(corpus.name)
+    return {"sha": sha, "size": os.path.getsize(path), "live": corpus.commit == f"zip:{sha}",
+            "at": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(os.path.getmtime(path)))}
+
+
 def summary(corpus: Corpus) -> dict:
     counts = Counter(row.status for row in Text.query.filter_by(corpus_id=corpus.id))
     live = Text.query.filter(Text.corpus_id == corpus.id, Text.state.isnot(None))
     chunked = live.filter(Text.derived.isnot(None))
     indexed = chunked.filter(Text.indexed == Text.derived).count()
     return {**corpus.json(), "texts": dict(counts), "live": live.count(), "chunked": chunked.count(), "indexed": indexed,
-            "check": last_check(corpus)}
+            "check": last_check(corpus), "zip": uploaded(corpus)}

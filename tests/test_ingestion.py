@@ -149,7 +149,8 @@ def test_an_invalid_text_is_refused_and_reported(ingest):
     assert run("a")["texts"]["unchanged"] == 2
 
 
-def test_a_text_that_cannot_be_cited_is_refused(ingest):
+def test_a_text_that_cannot_be_cited_is_refused(ingest, monkeypatch):
+    monkeypatch.setenv("INGEST_AUTO_CITE_WORDS", "0")
     urn = f"{AUTHOR}.w2.a-grc1"
     add(ingest, "a", make_corpus(ingest.tmp / "a", files={"w2": tei(urn, refs=False)}))
     report = run("a")

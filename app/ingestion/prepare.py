@@ -6,7 +6,11 @@ import time
 from contextlib import contextmanager
 from typing import Dict, List, Optional
 
-from .validation import Validator
+from lxml import etree
+
+from .validation import TEI, Validator
+
+UNITS = ("head", "p", "ab", "lg", "l")
 
 _tools: Dict[str, object] = {}
 
@@ -80,6 +84,59 @@ def adapt(source: str, target: str, stylesheets: List[str], params: Optional[dic
         handle.write(text)
 
 
+def xpath_of(element) -> str:
+    steps = []
+    while element is not None:
+        name, parent = etree.QName(element).localname, element.getparent()
+        if parent is None:
+            steps.append(name)
+            break
+        same = [item for item in parent if isinstance(item.tag, str) and etree.QName(item).localname == name]
+        steps.append(f"{name}[{same.index(element) + 1}]")
+        element = parent
+    return "/" + "/".join(reversed(steps))
+
+
+def words_of(element) -> str:
+    return " ".join("".join(element.itertext()).split())
+
+
+def add_citation(path: str, limit: int) -> Optional[str]:
+    try:
+        tree = etree.parse(path)
+    except (etree.XMLSyntaxError, OSError):
+        return None
+    root, ns = tree.getroot(), {"t": TEI}
+    header, body = root.find("t:teiHeader", ns), root.find("t:text/t:body", ns)
+    if header is None or body is None or root.xpath("t:teiHeader//t:refsDecl/t:citeStructure", namespaces=ns):
+        return None
+    text = words_of(body)
+    if not text or len(text.split()) > limit:
+        return None
+
+    def unit(element) -> bool:
+        return isinstance(element.tag, str) and etree.QName(element).namespace == TEI and etree.QName(element).localname in UNITS
+
+    units = [item for item in body.iter() if unit(item) and not any(unit(above) for above in item.iterancestors())]
+    parents = {item.getparent() for item in units}
+    covered = sum(len(words_of(item)) for item in units)
+    if len(units) > 1 and len(parents) == 1 and covered >= 0.95 * len(text):
+        kinds = " or ".join(f"self::{name}" for name in UNITS)
+        match = f"{xpath_of(units[0].getparent())}/*[{kinds}]"
+        kind = "line" if all(etree.QName(item).localname == "l" for item in units) else "paragraph"
+        note = f"cited by {kind}"
+    else:
+        match, kind, note = "/TEI/text/body", "text", "cited as one unit"
+    encoding = header.find("t:encodingDesc", ns)
+    if encoding is None:
+        encoding = etree.Element(f"{{{TEI}}}encodingDesc")
+        header.find("t:fileDesc", ns).addnext(encoding)
+    refs = etree.SubElement(encoding, f"{{{TEI}}}refsDecl", n="default")
+    etree.SubElement(refs, f"{{{TEI}}}citeStructure", unit=kind, match=match, use="position()")
+    tree.write(path, encoding="UTF-8", xml_declaration=True)
+    return f"citation: no citeStructure in the file, {note}"
+
+
 def navigation(path: str) -> dict:
     from dapytains.app.navigation import generate_paths
     from dapytains.tei.document import Document
@@ -112,8 +169,9 @@ def prepare_text(job: dict) -> dict:
     try:
         with time_limit(job.get("timeout") or 0):
             adapt(job["source"], job["target"], job.get("xsl") or [], job.get("params"))
+            note = add_citation(job["target"], job["auto_cite"]) if job.get("auto_cite") else None
             errors, warnings = validator(job.get("rng"), job.get("sch")).check(job["target"])
-            result["warnings"] = warnings
+            result["warnings"] = ([note] if note else []) + warnings
             if not errors:
                 nav = navigation(job["target"])
                 if "error" in nav:

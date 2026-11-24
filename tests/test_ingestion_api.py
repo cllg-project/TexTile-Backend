@@ -196,9 +196,10 @@ def test_the_status_answers_even_when_ingestion_was_never_set_up(api):
     assert not (api.tmp / "ingest").exists()
 
 
-def test_a_corpus_is_registered_run_and_followed_through_the_api(api):
+def test_a_corpus_is_registered_run_and_followed_through_the_api(api, monkeypatch):
     from app.ingestion import jobs
 
+    monkeypatch.setenv("INGEST_AUTO_CITE_WORDS", "0")
     folder = make_corpus(api.tmp / "a", files={"w2": tei(f"{AUTHOR}.w2.a-grc1", refs=False)})
     body = {"name": "a", "source": str(folder), "catalog": "catalog.xml", "kind": "partner"}
     saved = api.client.post("/ingestion/corpora", json=body, headers=AUTH).get_json()
@@ -282,7 +283,7 @@ def test_a_corpus_is_removed_through_the_api(api):
     assert collection(AUTHOR) is None and api.es.live(ALIAS) == {}
 
 
-def test_a_file_can_be_previewed_without_being_ingested(api):
+def test_a_file_can_be_previewed_without_being_ingested(api, monkeypatch):
     from dapytains.app.database import Collection
 
     good = api.client.post("/ingestion/preview", headers=AUTH, content_type="multipart/form-data",
@@ -292,8 +293,9 @@ def test_a_file_can_be_previewed_without_being_ingested(api):
                                 "first": [{"ref": "1", "type": "book"}, {"ref": "2", "type": "book"}]}
     assert good["chunks"][0]["start"] == "1.1" and "δοκιμή" in good["chunks"][0]["text"] and "<" in good["chunks"][0]["html"]
 
-    bad = api.client.post("/ingestion/preview", headers=AUTH, content_type="multipart/form-data",
-                          data={"file": (io.BytesIO(tei("urn:x:1", refs=False).encode("utf-8")), "two.xml")}).get_json()
+    monkeypatch.setenv("INGEST_AUTO_CITE_WORDS", "0")
+    bare = {"file": (io.BytesIO(tei("urn:x:1", refs=False).encode("utf-8")), "two.xml")}
+    bad = api.client.post("/ingestion/preview", headers=AUTH, content_type="multipart/form-data", data=bare).get_json()
     assert bad["status"] == "invalid" and bad["trees"] == [] and "citation" in bad["messages"][0]
     assert api.client.post("/ingestion/preview", headers=AUTH).status_code == 400
     assert Collection.query.count() == 0

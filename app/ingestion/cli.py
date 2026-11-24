@@ -6,7 +6,7 @@ from flask import current_app
 
 from dapytains.app.database import db
 
-from . import catalog, config, jobs, lemmas, pipeline
+from . import catalog, config, jobs, lemmas, pipeline, sources
 from .models import Corpus, Job, Text
 from .preview import preview as preview_file
 
@@ -61,6 +61,7 @@ def show_report(job: Job) -> None:
 
 
 def launch(corpus, action, options, queue):
+    db.create_all()
     try:
         job = jobs.enqueue(corpus, action, options)
         if queue:
@@ -77,7 +78,7 @@ def launch(corpus, action, options, queue):
 @ingest_group.command("add")
 @click.argument("name")
 @click.argument("source")
-@click.option("--catalog", "catalog_path", required=True, help="Catalog file inside the corpus")
+@click.option("--catalog", "catalog_path", default="", help="Catalog file inside the corpus, none to build one from the TEI headers")
 @click.option("--kind", default="internal", type=click.Choice(config.KINDS), help="Who owns the corpus")
 @click.option("--ref", default=None, help="Branch, tag or commit to use")
 @click.option("--xsl", multiple=True, help="Adaptation stylesheet, can be given several times")
@@ -136,6 +137,38 @@ def check(name, ref, queue):
     """Say what a run would change, nothing is ingested"""
     with current_app.app_context():
         launch(name, "check", {"ref": ref} if ref else {}, queue)
+
+
+@ingest_group.command("upload")
+@click.argument("name")
+@click.argument("path", type=click.Path(exists=True, dir_okay=False))
+@click.option("--run", "then_run", is_flag=True, help="Ingest right after, instead of only checking")
+@click.option("--queue", is_flag=True, help="Only queue the job for the worker")
+def upload(name, path, then_run, queue):
+    """Send a new zip for a corpus whose source is upload"""
+    with current_app.app_context():
+        try:
+            corpus = pipeline.get_corpus(name)
+            if corpus.source != config.UPLOAD:
+                raise pipeline.IngestError("this corpus reads its texts from its source, not from a zip")
+            with open(path, "rb") as handle:
+                info = sources.store_zip(name, handle, corpus.commit)
+        except (pipeline.IngestError, sources.SourceError) as error:
+            fail(error)
+        click.echo(f"zip {info['sha'][:12]}: {info['xml']} xml files, {info['size']} bytes")
+        if info["same"]:
+            click.echo("same zip as the one ingested, nothing to do")
+            return
+        launch(name, "run" if then_run else "check", {}, queue)
+
+
+@ingest_group.command("refresh")
+@click.argument("identifiers", nargs=-1)
+@click.option("--queue", is_flag=True, help="Only queue the job for the worker")
+def refresh(identifiers, queue):
+    """Send the metadata of these collections and of what is below them to the search again"""
+    with current_app.app_context():
+        launch(None, "refresh", {"nodes": list(identifiers)} if identifiers else {}, queue)
 
 
 @ingest_group.command("index")
