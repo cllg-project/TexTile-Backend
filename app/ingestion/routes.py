@@ -3,12 +3,12 @@ import os
 import tempfile
 from functools import wraps
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, Response, jsonify, request
 from werkzeug.utils import secure_filename
 
 from dapytains.app.database import db
 
-from . import catalog, config, jobs, pipeline
+from . import catalog, config, edits, jobs, pipeline, sources
 from .models import Corpus, Job, Text
 from .preview import preview
 
@@ -32,7 +32,7 @@ def admin(view):
             return message("wrong or missing token", 401)
         try:
             return view(*args, **kwargs)
-        except (pipeline.IngestError, catalog.CatalogError) as error:
+        except (pipeline.IngestError, catalog.CatalogError, edits.EditError, sources.SourceError) as error:
             db.session.rollback()
             return message(str(error), 400)
     return wrapper
@@ -53,11 +53,11 @@ def corpora_route():
 @admin
 def save_corpus_route():
     data = request.get_json(silent=True) or {}
-    missing = [key for key in ("name", "source", "catalog") if not data.get(key)]
+    missing = [key for key in ("name", "source") if not data.get(key)]
     if missing:
         return message(f"missing: {', '.join(missing)}", 400)
     corpus = pipeline.save_corpus(
-        data["name"], data["source"], data["catalog"], kind=data.get("kind") or "internal", ref=data.get("ref"),
+        data["name"], data["source"], data.get("catalog") or "", kind=data.get("kind") or "internal", ref=data.get("ref"),
         xsl=data.get("xsl") or [], params=data.get("params") or {}, rank=data.get("rank"), only=data.get("only"))
     return jsonify(pipeline.summary(corpus))
 
@@ -88,6 +88,23 @@ def run_route(name):
     data = request.get_json(silent=True) or {}
     options = {key: data[key] for key in ("ref", "force", "index", "lemmas", "workers") if key in data}
     return jsonify(jobs.enqueue(name, "run", options).json()), 202
+
+
+@blueprint.post("/corpora/<name>/upload")
+@admin
+def upload_route(name):
+    corpus = pipeline.get_corpus(name)
+    if corpus.source != config.UPLOAD:
+        return message("this corpus reads its texts from its source, not from a zip", 400)
+    upload = request.files.get("file")
+    if upload is None or not upload.filename:
+        return message("missing: file", 400)
+    if (request.content_length or 0) > config.max_zip() + 1024 * 1024:
+        return message("the zip is too big", 413)
+    info = sources.store_zip(corpus.name, upload.stream, corpus.commit)
+    then = request.form.get("then") or "check"
+    job = jobs.enqueue(corpus.name, then, {}) if then in ("check", "run") and not info["same"] else None
+    return jsonify({**info, "job": job.json() if job else None}), 202 if job else 200
 
 
 @blueprint.get("/corpora/<name>/texts")
@@ -154,6 +171,74 @@ def pick_title_route():
     return jsonify({"identifier": collection.identifier, "title": collection.title, "job": job.id})
 
 
+@blueprint.get("/nodes")
+@admin
+def nodes_route():
+    size = min(100, max(1, request.args.get("size", 20, type=int)))
+    return jsonify(edits.search(request.args.get("q", ""), request.args.get("kind", ""),
+                                max(1, request.args.get("page", 1, type=int)), size))
+
+
+@blueprint.get("/node")
+@admin
+def node_route():
+    if not request.args.get("id"):
+        return message("missing: id", 400)
+    return jsonify(edits.detail(request.args["id"]))
+
+
+@blueprint.put("/node")
+@admin
+def save_node_route():
+    identifier = request.args.get("id")
+    data = request.get_json(silent=True) or {}
+    if not identifier:
+        return message("missing: id", 400)
+    edits.save(identifier, data.get("fields") or {}, data.get("drop") or [])
+    parents = data.get("parents") or {}
+    if any(parents.get(key) for key in ("add", "remove", "reset")):
+        edits.move(identifier, parents.get("add") or [], parents.get("remove") or [], parents.get("reset") or [])
+    db.session.commit()
+    job = jobs.refresh_later([identifier])
+    return jsonify({**edits.detail(identifier), "job": job.id})
+
+
+@blueprint.get("/edits")
+@admin
+def edits_route():
+    return jsonify({"edits": edits.overview()})
+
+
+@blueprint.get("/metadata.csv")
+@admin
+def metadata_export_route():
+    text = edits.export(request.args.get("root") or None)
+    return Response(text, mimetype="text/csv", headers={"Content-Disposition": "attachment; filename=metadata.csv"})
+
+
+@blueprint.post("/metadata")
+@admin
+def metadata_import_route():
+    upload = request.files.get("file")
+    if upload is None:
+        return message("missing: file", 400)
+    raw = upload.read(MAX_UPLOAD + 1)
+    if len(raw) > MAX_UPLOAD:
+        return message("the file is too big", 413)
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = raw.decode("latin-1")
+    found = edits.plan(text)
+    changes = found.pop("changes")
+    if request.form.get("dry") in ("1", "true", "yes") or found.get("error"):
+        return jsonify({**found, "applied": False})
+    done = edits.apply(changes)
+    db.session.commit()
+    job = jobs.refresh_later(done) if done else None
+    return jsonify({**found, "applied": True, "nodes": len(done), "job": job.id if job else None})
+
+
 @blueprint.post("/preview")
 @admin
 def preview_route():
@@ -180,5 +265,8 @@ def chunks_route():
 
 
 def add_routes(app) -> None:
+    from .texts import blueprint as texts
+
     app.register_blueprint(blueprint)
+    app.register_blueprint(texts)
     app.add_url_rule("/chunks/", "chunks_route", chunks_route)
