@@ -75,6 +75,10 @@ def save_corpus(name: str, source: str, catalog_path: str, kind: str = "internal
         raise IngestError("the corpus name can only have letters, digits, - and _")
     if source == config.UPLOAD and ref:
         raise IngestError("a ref needs a git url as source, an uploaded zip has none")
+    if source != config.UPLOAD:
+        for other in Corpus.query.filter(Corpus.name != name):
+            if (other.source, other.catalog or "", other.only or None, other.ref or None) == (source, catalog_path or "", only or None, ref or None):
+                raise IngestError(f"corpus {other.name} already takes these texts from the same place")
     corpus = Corpus.query.filter_by(name=name).first()
     if corpus is None:
         if rank is None:
@@ -148,7 +152,7 @@ def restamp(path: str, base: dict) -> None:
 def scan(corpus: Corpus, folder: str, parsed: catalog.Parsed, force: bool, report: dict):
     xsl = stylesheet_paths(corpus, folder)
     cite = config.auto_cite_words()
-    tei_key = files_sha([*xsl, config.rng_path(), config.sch_path()], extra={**(corpus.params or {}), "auto cite": cite})
+    tei_key = files_sha([*xsl, config.rng_path(), config.sch_path()], extra={**(corpus.params or {}), "auto cite": cite, "cite rule": 2})
     rows = {row.identifier: row for row in Text.query.filter_by(corpus_id=corpus.id)}
     owned = catalog.owners(parsed.resources, corpus)
     jobs, counts = [], Counter()
@@ -208,7 +212,8 @@ def apply(corpus: Corpus, parsed: catalog.Parsed, rows: Dict[str, Text], jobs: L
             if result["status"] == "valid":
                 if row.stored and row.stored != job["target"]:
                     stale.append(row.stored)
-                row.state, row.stored, row.lang = job["key"], job["target"], result["nav"].get("lang") or None
+                row.state, row.stored = job["key"], job["target"]
+                row.lang = result["nav"].get("lang") or config.guess_lang(identifier) or None
                 changed.append(identifier)
             else:
                 problems.append({"identifier": identifier, "path": job["path"], "status": result["status"],

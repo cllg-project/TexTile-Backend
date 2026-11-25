@@ -1,4 +1,5 @@
 import os
+import re
 
 from ..constants import basedir
 
@@ -38,6 +39,8 @@ CHUNKS_INDEX = os.getenv("ELASTICSEARCH_CHUNKS_INDEX", "chunks")
 
 KINDS = ("internal", "partner", "external")
 LANGS = {"la": "lat"}
+EDITION_LANGS = {"grc", "lat", "fro", "frm", "fra", "eng", "deu", "ita", "spa", "oci", "dum", "ara", "heb", "syc", "cop"}
+CTS_LANGS = {"greekLit": "grc", "latinLit": "lat"}
 OUTPUT_VERSION = "1"
 UPLOAD = "upload"
 
@@ -74,3 +77,13 @@ def lemma_models() -> dict:
     raw = os.getenv("LEMMA_MODELS", "grc=grc,lat=lasla,fro=fro")
     pairs = (item.split("=", 1) for item in raw.split(",") if "=" in item)
     return {lang.strip(): model.strip() for lang, model in pairs}
+
+
+def guess_lang(identifier: str) -> str:
+    parts = (identifier or "").split(":")
+    found = re.search(r"-([a-z]{3})\d*$", parts[-1])
+    if found and found.group(1) in EDITION_LANGS:
+        return found.group(1)
+    if len(parts) > 2 and parts[0] == "urn" and parts[1] == "cts":
+        return CTS_LANGS.get(parts[2], "")
+    return ""
