@@ -1,0 +1,100 @@
+from datetime import datetime, timezone
+
+from dapytains.app.database import db, JSONEncoded
+
+
+class JSON(JSONEncoded):
+    cache_ok = True
+
+
+def now() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def stamp(value):
+    return value.isoformat() if value else None
+
+
+class User(db.Model):
+    __tablename__ = "account_user"
+
+    id = db.Column(db.Integer, primary_key=True)
+    email = db.Column(db.String, nullable=False, unique=True, index=True)
+    name = db.Column(db.String, nullable=False, default="")
+    password = db.Column(db.String)
+    role = db.Column(db.String, nullable=False, default="user")
+    active = db.Column(db.Boolean, nullable=False, default=True)
+    institution = db.Column(db.String)
+    orcid = db.Column(db.String)
+    prefs = db.Column(JSON)
+    created = db.Column(db.DateTime, default=now)
+    seen = db.Column(db.DateTime)
+
+    def json(self) -> dict:
+        from .auth import allowed
+
+        return {
+            "id": self.id, "email": self.email, "name": self.name, "role": self.role, "active": self.active,
+            "institution": self.institution or "", "orcid": self.orcid or "", "prefs": self.prefs or {},
+            "created": stamp(self.created), "seen": stamp(self.seen), "can": allowed(self),
+        }
+
+
+class Session(db.Model):
+    __tablename__ = "account_session"
+
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey("account_user.id"), nullable=False, index=True)
+    token = db.Column(db.String, nullable=False, unique=True)
+    agent = db.Column(db.String)
+    created = db.Column(db.DateTime, default=now)
+    expires = db.Column(db.DateTime, nullable=False)
+    seen = db.Column(db.DateTime, default=now)
+
+
+class Invite(db.Model):
+    __tablename__ = "account_invite"
+
+    id = db.Column(db.Integer, primary_key=True)
+    email = db.Column(db.String, nullable=False, index=True)
+    role = db.Column(db.String, nullable=False, default="user")
+    purpose = db.Column(db.String, nullable=False, default="invite")
+    token = db.Column(db.String, nullable=False, unique=True)
+    by_id = db.Column(db.Integer, db.ForeignKey("account_user.id"))
+    created = db.Column(db.DateTime, default=now)
+    expires = db.Column(db.DateTime, nullable=False)
+    used = db.Column(db.DateTime)
+
+    def json(self) -> dict:
+        return {"id": self.id, "email": self.email, "role": self.role, "purpose": self.purpose,
+                "created": stamp(self.created), "expires": stamp(self.expires), "used": stamp(self.used)}
+
+
+class Item(db.Model):
+    __tablename__ = "account_item"
+
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey("account_user.id"), nullable=False, index=True)
+    kind = db.Column(db.String, nullable=False)
+    target = db.Column(db.String, nullable=False)
+    ref = db.Column(db.String)
+    label = db.Column(db.String)
+    note = db.Column(db.Text)
+    created = db.Column(db.DateTime, default=now)
+
+    def json(self) -> dict:
+        return {"id": self.id, "kind": self.kind, "target": self.target, "ref": self.ref or "", "label": self.label or "",
+                "note": self.note or "", "created": stamp(self.created)}
+
+
+class Search(db.Model):
+    __tablename__ = "account_search"
+
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey("account_user.id"), nullable=False, index=True)
+    label = db.Column(db.String, nullable=False, default="")
+    url = db.Column(db.String, nullable=False)
+    created = db.Column(db.DateTime, default=now)
+
+    def json(self) -> dict:
+        return {"id": self.id, "label": self.label, "url": self.url, "created": stamp(self.created)}

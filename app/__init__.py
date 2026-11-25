@@ -62,6 +62,8 @@ apply_db_changes(db)
 db.init_app(app)
 register_cli(app)
 
+from .accounts import init_app as init_accounts
+init_accounts(app)
 from .ingestion import init_app as init_ingestion
 init_ingestion(app)
 add_search_routes(app)
