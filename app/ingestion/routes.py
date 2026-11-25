@@ -23,13 +23,19 @@ def message(text: str, code: int):
 def admin(view):
     @wraps(view)
     def wrapper(*args, **kwargs):
-        expected = config.token()
-        if not expected:
-            return message("the ingestion admin is off, set INGEST_TOKEN to turn it on", 403)
-        header = request.headers.get("Authorization", "")
-        given = header[7:] if header.startswith("Bearer ") else request.headers.get("X-Ingest-Token", "")
-        if not hmac.compare_digest(given.encode("utf-8"), expected.encode("utf-8")):
-            return message("wrong or missing token", 401)
+        from ..accounts.auth import can, current_user
+
+        user = current_user()
+        if user is not None and not can(user, "corpus"):
+            return message("your account cannot manage the corpora", 403)
+        if user is None:
+            expected = config.token()
+            header = request.headers.get("Authorization", "")
+            given = header[7:] if header.startswith("Bearer ") else request.headers.get("X-Ingest-Token", "")
+            if not given:
+                return message("sign in first", 401)
+            if not expected or not hmac.compare_digest(given.encode("utf-8"), expected.encode("utf-8")):
+                return message("sign in again, the session is over or the token is wrong", 401)
         try:
             return view(*args, **kwargs)
         except (pipeline.IngestError, catalog.CatalogError, edits.EditError, sources.SourceError) as error:

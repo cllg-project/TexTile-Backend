@@ -186,7 +186,7 @@ def test_the_status_is_public_and_the_rest_needs_the_token(api, monkeypatch):
     assert api.client.get("/ingestion/corpora", headers=AUTH).get_json() == {"corpora": []}
     assert api.client.get("/ingestion/corpora", headers={"X-Ingest-Token": TOKEN}).status_code == 200
     monkeypatch.delenv("INGEST_TOKEN")
-    assert api.client.get("/ingestion/corpora", headers=AUTH).status_code == 403
+    assert api.client.get("/ingestion/corpora", headers=AUTH).status_code == 401
     assert api.client.get("/ingestion/status").status_code == 200
 
 
