@@ -13,36 +13,45 @@ from .models import Job, now
 
 
 ACTIONS = ("run", "check", "index", "lemmas", "remove", "refresh")
-NO_BANNER = ("check", "refresh")
+NO_BANNER = ("check", "refresh", "lemmas")
+LANES = ("main", "lemmas")
+
+
+def lane_of(action: str) -> str:
+    return "lemmas" if action == "lemmas" else "main"
 
 
 class Busy(Exception):
     pass
 
 
-def lock_path() -> str:
+def lock_name(lane: str = "main") -> str:
+    return "lock" if lane == "main" else f"lock-{lane}"
+
+
+def lock_path(lane: str = "main") -> str:
     os.makedirs(config.data_dir(), exist_ok=True)
-    return config.path("lock")
+    return config.path(lock_name(lane))
 
 
 @contextmanager
-def lock():
-    handle = open(lock_path(), "a")
+def lock(lane: str = "main"):
+    handle = open(lock_path(lane), "a")
     try:
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
-            raise Busy("another ingestion is running")
+            raise Busy("another ingestion is running" if lane == "main" else "another lemma job is running")
         yield
     finally:
         handle.close()
 
 
-def busy() -> bool:
-    if not os.path.exists(config.path("lock")):
+def busy(lane: str = "main") -> bool:
+    if not os.path.exists(config.path(lock_name(lane))):
         return False
     try:
-        with lock():
+        with lock(lane):
             return False
     except Busy:
         return True
@@ -75,12 +84,20 @@ def refresh_later(nodes) -> Job:
     return enqueue(None, "refresh", {"nodes": nodes})
 
 
+def follow(item: dict, after: int) -> Job:
+    options = item.get("options") or {}
+    for same in Job.query.filter_by(corpus=item.get("corpus"), action=item["action"], status="queued").order_by(Job.id):
+        if {key: value for key, value in (same.options or {}).items() if key != "after"} == options:
+            return same
+    return enqueue(item.get("corpus"), item["action"], {**options, "after": after})
+
+
 def run_action(job: Job, callback) -> dict:
     options = job.options or {}
     if job.action == "run":
         return pipeline.run(
             job.corpus, ref=options.get("ref"), workers=options.get("workers"), force=bool(options.get("force")),
-            index=options.get("index", True), with_lemmas=bool(options.get("lemmas")), callback=callback)
+            index=options.get("index", True), with_lemmas=options.get("lemmas"), callback=callback)
     if job.action == "check":
         return pipeline.check(job.corpus, ref=options.get("ref"), callback=callback)
     if job.action == "index":
@@ -92,8 +109,10 @@ def run_action(job: Job, callback) -> dict:
     return pipeline.remove(job.corpus, callback=callback)
 
 
-def close_stale() -> None:
+def close_stale(lane: str = "main") -> None:
     for job in Job.query.filter_by(status="running"):
+        if lane_of(job.action) != lane:
+            continue
         job.status, job.error, job.finished = "failed", "interrupted", now()
     db.session.commit()
 
@@ -114,8 +133,9 @@ def execute(job: Job, listener=None) -> Job:
         if listener:
             listener(step, done, total)
 
-    with lock():
-        close_stale()
+    lane = lane_of(job.action)
+    with lock(lane):
+        close_stale(lane)
         job = db.session.get(Job, job_id)
         job.status, job.started, job.error = "running", now(), None
         db.session.commit()
@@ -135,23 +155,46 @@ def execute(job: Job, listener=None) -> Job:
         if not failure:
             job.done = job.total
         db.session.commit()
+        queued = []
+        for item in ((report or {}).get("next") or []) if not failure else []:
+            queued.append(follow(item, job.id).id)
+        if queued:
+            job.report = {**(job.report or {}), "queued": queued}
+            db.session.commit()
     return job
 
 
-def run_next() -> Optional[Job]:
-    job = Job.query.filter_by(status="queued").order_by(Job.id).first()
-    return execute(job) if job else None
+def waiting(lane: Optional[str] = None):
+    query = Job.query.filter_by(status="queued").order_by(Job.id)
+    if lane == "main":
+        query = query.filter(Job.action != "lemmas")
+    elif lane == "lemmas":
+        query = query.filter(Job.action == "lemmas")
+    return query
 
 
-def work(poll: float = 5, once: bool = False) -> None:
-    try:
-        with lock():
-            close_stale()
-    except Busy:
-        pass
+def run_next(lane: Optional[str] = None, listener=None, told=None) -> Optional[Job]:
+    for job in waiting(lane).limit(20):
+        if not busy(lane_of(job.action)):
+            if told:
+                told(job, False)
+            done = execute(job, listener)
+            if told:
+                told(done, True)
+            return done
+    return None
+
+
+def work(poll: float = 5, once: bool = False, lane: Optional[str] = None, listener=None, told=None) -> None:
+    for name in ([lane] if lane else LANES):
+        try:
+            with lock(name):
+                close_stale(name)
+        except Busy:
+            pass
     while True:
         try:
-            job = run_next()
+            job = run_next(lane, listener, told)
         except Busy:
             job = None
         if once and job is None:
@@ -163,10 +206,18 @@ def work(poll: float = 5, once: bool = False) -> None:
 
 def status() -> dict:
     try:
-        running = Job.query.filter_by(status="running").order_by(Job.id.desc()).first() if busy() else None
+        live = {lane: busy(lane) for lane in LANES}
+        running = [job for job in Job.query.filter_by(status="running").order_by(Job.id.desc()) if live[lane_of(job.action)]]
         queued = Job.query.filter_by(status="queued").count()
     except SQLAlchemyError:
         db.session.rollback()
         return {"staging": False, "job": None, "queued": 0}
-    changing = running is not None and running.action not in NO_BANNER
-    return {"staging": changing, "job": running.json() if running else None, "queued": queued}
+    changing = next((job for job in running if job.action not in NO_BANNER), None)
+    shown = changing or (running[0] if running else None)
+    if shown is not None and changing is None and (shown.options or {}).get("after"):
+        parent = db.session.get(Job, shown.options["after"])
+        shown = parent if parent is not None and parent.status == "done" else shown
+    out = {"staging": changing is not None, "job": shown.json() if shown else None, "queued": queued}
+    if len(running) > 1:
+        out["jobs"] = [job.json() for job in running]
+    return out

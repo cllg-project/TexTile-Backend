@@ -157,8 +157,8 @@ def test_progress_gives_a_percentage_and_the_time_left_in_the_step():
     job = SimpleNamespace(action="run", options={"lemmas": True}, status="running", step="chunks", done=25, total=100,
                           started=start, stepped=start + timedelta(seconds=60), moved=start + timedelta(seconds=160), finished=None)
     data = progress(job, start + timedelta(seconds=160))
-    assert data["steps"] == ["fetch", "scan", "validate", "catalog", "chunks", "index", "lemmas", "tokens"]
-    assert data["position"] == 5 and data["step_percent"] == 25 and data["percent"] == 18
+    assert data["steps"] == ["fetch", "scan", "validate", "catalog", "chunks", "index", "lemmas"]
+    assert data["position"] == 5 and data["step_percent"] == 25 and data["percent"] == 19
     assert data["eta"] == 300 and data["elapsed"] == 160 and data["step_elapsed"] == 100
     assert progress(job, start + timedelta(seconds=170))["eta"] == 290
     assert progress(job, start + timedelta(seconds=181))["eta"] is None
@@ -173,7 +173,7 @@ def test_progress_gives_a_percentage_and_the_time_left_in_the_step():
     assert data["percent"] == 100 and data["elapsed"] == 200 and data["eta"] is None
 
     assert steps("run", {"index": False}) == ["fetch", "scan", "validate", "catalog", "chunks"]
-    assert steps("run", {"index": False, "lemmas": True})[-1] == "lemmas"
+    assert steps("run", {"index": False, "lemmas": True})[-1] == "chunks"
     assert steps("check") == ["fetch", "scan"] and steps("remove") == ["catalog", "index"] and steps("nope") == []
 
 

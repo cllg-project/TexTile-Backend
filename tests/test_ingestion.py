@@ -534,6 +534,8 @@ def test_lemmas_are_tagged_once_and_sent_to_the_index(ingest, monkeypatch):
     monkeypatch.setattr(lemmas, "run", fake_run)
     add(ingest, "a", make_corpus(ingest.tmp / "a"))
     report = run("a", with_lemmas=True)
+    assert report["next"] == [{"corpus": "a", "action": "lemmas", "options": {}}] and calls == []
+    report = pipeline.tag("a")
     assert report["lemmas"]["tagged"] == 2 and calls == [{"grc": 2}]
     doc = docs_of(ingest, f"{AUTHOR}.w1.a-grc1")[0]
     assert doc["annotations"][0]["ref"] == "1.1" and "|" in doc["tokens"]
@@ -541,6 +543,7 @@ def test_lemmas_are_tagged_once_and_sent_to_the_index(ingest, monkeypatch):
     pipeline.tag("a")
     assert len(calls) == 1
     run("a", force=True, with_lemmas=True)
+    pipeline.tag("a")
     assert len(calls) == 1 and docs_of(ingest, f"{AUTHOR}.w1.a-grc1")[0]["tokens"] == doc["tokens"]
 
 
@@ -566,9 +569,12 @@ def test_results_tagged_elsewhere_can_be_brought_back(ingest, monkeypatch):
 
 
 def test_lemmas_without_their_python_say_so(ingest, monkeypatch):
+    from app.ingestion import pipeline
+
     monkeypatch.delenv("LEMMA_PYTHON", raising=False)
     add(ingest, "a", make_corpus(ingest.tmp / "a"))
-    report = run("a", with_lemmas=True)
+    run("a", with_lemmas=True)
+    report = pipeline.tag("a")
     assert "LEMMA_PYTHON" in report["errors"][0]
 
 

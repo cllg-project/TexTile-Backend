@@ -64,7 +64,8 @@ def save_corpus_route():
         return message(f"missing: {', '.join(missing)}", 400)
     corpus = pipeline.save_corpus(
         data["name"], data["source"], data.get("catalog") or "", kind=data.get("kind") or "internal", ref=data.get("ref"),
-        xsl=data.get("xsl") or [], params=data.get("params") or {}, rank=data.get("rank"), only=data.get("only"))
+        xsl=data.get("xsl") or [], params=data.get("params") or {}, rank=data.get("rank"), only=data.get("only"),
+        with_lemmas=bool(data["lemmas"]) if "lemmas" in data else None)
     return jsonify(pipeline.summary(corpus))
 
 
@@ -111,6 +112,12 @@ def upload_route(name):
     then = request.form.get("then") or "check"
     job = jobs.enqueue(corpus.name, then, {}) if then in ("check", "run") and not info["same"] else None
     return jsonify({**info, "job": job.json() if job else None}), 202 if job else 200
+
+
+@blueprint.post("/corpora/<name>/lemmas")
+@admin
+def corpus_lemmas_route(name):
+    return jsonify(jobs.enqueue(pipeline.get_corpus(name).name, "lemmas").json()), 202
 
 
 @blueprint.get("/corpora/<name>/texts")

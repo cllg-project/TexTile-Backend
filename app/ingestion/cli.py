@@ -1,5 +1,7 @@
 import json
 import os
+import time
+from datetime import datetime
 
 import click
 from flask import current_app
@@ -73,6 +75,17 @@ def launch(corpus, action, options, queue):
     show_report(job)
     if job.status != "done":
         raise SystemExit(1)
+    for job_id in (job.report or {}).get("queued") or []:
+        follow = db.session.get(Job, job_id)
+        if jobs.lane_of(follow.action) == "lemmas" and not lemmas.available():
+            click.echo(f"job {follow.id} {follow.action} queued, the lemma worker runs it")
+            continue
+        try:
+            follow = jobs.execute(follow, show_progress)
+        except jobs.Busy as error:
+            click.echo(f"job {follow.id} {follow.action} queued, {error}")
+            continue
+        show_report(follow)
 
 
 @ingest_group.command("add")
@@ -85,13 +98,15 @@ def launch(corpus, action, options, queue):
 @click.option("--param", multiple=True, help="Stylesheet parameter as name=value")
 @click.option("--rank", type=int, default=None, help="Lower rank wins when titles differ")
 @click.option("--only", default=None, help="Only take the texts whose path matches, for example data/tlg2062/*")
-def add(name, source, catalog_path, kind, ref, xsl, param, rank, only):
+@click.option("--lemmas/--no-lemmas", "with_lemmas", default=None, help="Tag lemma and pos after each ingestion")
+def add(name, source, catalog_path, kind, ref, xsl, param, rank, only, with_lemmas):
     """Register a corpus or change its settings"""
     params = dict(item.split("=", 1) for item in param if "=" in item)
     with current_app.app_context():
         db.create_all()
         try:
-            corpus = pipeline.save_corpus(name, source, catalog_path, kind=kind, ref=ref, xsl=list(xsl), params=params, rank=rank, only=only)
+            corpus = pipeline.save_corpus(name, source, catalog_path, kind=kind, ref=ref, xsl=list(xsl), params=params, rank=rank,
+                                          only=only, with_lemmas=with_lemmas)
         except pipeline.IngestError as error:
             fail(error)
         click.echo(f"corpus {corpus.name} saved with rank {corpus.rank}")
@@ -116,11 +131,13 @@ def list_corpora():
 @click.option("--workers", type=int, default=None, help="Number of processes")
 @click.option("--force", is_flag=True, help="Process every text again")
 @click.option("--no-index", is_flag=True, help="Skip elasticsearch")
-@click.option("--lemmas", "with_lemmas", is_flag=True, help="Tag lemma and pos after indexing")
+@click.option("--lemmas/--no-lemmas", "with_lemmas", default=None, help="Tag lemma and pos after indexing, the corpus setting by default")
 @click.option("--queue", is_flag=True, help="Only queue the job for the worker")
 def run(name, ref, workers, force, no_index, with_lemmas, queue):
     """Ingest what changed in a corpus"""
-    options = {"force": force, "index": not no_index, "lemmas": with_lemmas}
+    options = {"force": force, "index": not no_index}
+    if with_lemmas is not None:
+        options["lemmas"] = with_lemmas
     if ref:
         options["ref"] = ref
     if workers is not None:
@@ -194,7 +211,7 @@ def lemma_command(name, export_dir, import_glob, queue):
                 corpus = pipeline.get_corpus(name) if name else None
             except pipeline.IngestError as error:
                 fail(error)
-            rows = [row for row in pipeline.pending_rows(corpus) if row.lemmas != row.derived]
+            rows = pipeline.untagged(corpus)
             tasks = pipeline.lemma_tasks(rows, pipeline.corpus_names())
             files = lemmas.write_tasks(export_dir, tasks)
             click.echo(f"{sum(len(items) for items in tasks.values())} chunks to tag in {len(files)} files")
@@ -241,7 +258,8 @@ def list_jobs(limit):
     """Show the last jobs"""
     with current_app.app_context():
         state = jobs.status()
-        click.echo("an ingestion is running" if state["staging"] else "a check is running" if state["job"] else "nothing is running")
+        job = state["job"]
+        click.echo("an ingestion is running" if state["staging"] else f"a {job['action']} job is running" if job else "nothing is running")
         for job in Job.query.order_by(Job.id.desc()).limit(limit):
             data = job.json()
             where = ""
@@ -265,11 +283,34 @@ def show_job(job_id):
 @ingest_group.command("worker")
 @click.option("--once", is_flag=True, help="Stop when the queue is empty")
 @click.option("--poll", default=5.0, help="Seconds between two looks at the queue")
-def worker(once, poll):
+@click.option("--lane", type=click.Choice(jobs.LANES), default=None, help="Only the jobs of this lane, both by default")
+def worker(once, poll, lane):
     """Run the queued jobs one after the other"""
+    seen = {}
+
+    def now() -> str:
+        return datetime.now().strftime("%H:%M:%S")
+
+    def listener(step: str, done: int, total: int) -> None:
+        part = int(10 * done / total) if total else 0
+        if (step, part) != (seen.get("step"), seen.get("part")) or time.time() - seen.get("at", 0) > 30:
+            seen.update(step=step, part=part, at=time.time())
+            click.echo(f"{now()}  {step} {done}/{total}" if total else f"{now()}  {step}")
+
+    def told(job: Job, finished: bool) -> None:
+        if not finished:
+            seen.clear()
+            click.echo(f"{now()} job {job.id} {job.action}{' ' + job.corpus if job.corpus else ''} started")
+            return
+        show_report(job)
+        spent = int((job.finished - job.started).total_seconds()) if job.finished and job.started else None
+        click.echo(f"{now()} job {job.id} {job.status}" + (f" in {clock(spent)}" if spent is not None else "")
+                   + (f": {job.error.splitlines()[0]}" if job.error else ""))
+
     with current_app.app_context():
         db.create_all()
-        jobs.work(poll=poll, once=once)
+        click.echo(f"{now()} worker ready for {lane or 'all'} jobs, looking every {poll:g} s")
+        jobs.work(poll=poll, once=once, lane=lane, listener=listener, told=told)
 
 
 @ingest_group.command("preview")

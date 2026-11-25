@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 import tempfile
+import time
 import unicodedata
 from typing import Callable, Dict, Iterable, List, Optional
 
@@ -108,6 +109,14 @@ def write_tasks(folder: str, tasks: Dict[str, Dict[str, str]], shard: int = 200)
     return files
 
 
+def count_lines(path: str) -> int:
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return sum(1 for line in handle if line.endswith("\n"))
+    except OSError:
+        return 0
+
+
 def read_results(path: str) -> int:
     count = 0
     with open(path, encoding="utf-8") as handle:
@@ -118,6 +127,10 @@ def read_results(path: str) -> int:
             store(row["model"], row["key"], row["tokens"])
             count += 1
     return count
+
+
+def available() -> bool:
+    return bool(config.lemma_python())
 
 
 def run(tasks: Dict[str, Dict[str, str]], progress: Optional[Callable[[int, int], None]] = None, shard: int = 200):
@@ -132,14 +145,23 @@ def run(tasks: Dict[str, Dict[str, str]], progress: Optional[Callable[[int, int]
             if model in broken:
                 continue
             results = name + ".out"
-            try:
-                finished = subprocess.run([python, WORKER, model, name, results], capture_output=True, text=True)
-            except OSError as error:
-                raise LemmaError(f"lemma worker cannot start: {error}")
+            command = [python, WORKER, model, name, results, "--device", config.lemma_device(),
+                       "--nice", str(config.lemma_nice())] + (["--threads", str(config.lemma_threads())] if config.lemma_threads() else [])
+            with open(results + ".log", "w+", encoding="utf-8") as log:
+                try:
+                    process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=log, text=True)
+                except OSError as error:
+                    raise LemmaError(f"lemma worker cannot start: {error}")
+                while process.poll() is None:
+                    time.sleep(2)
+                    if progress:
+                        progress(done + count_lines(results), total)
+                log.seek(0)
+                said = log.read()
             if os.path.exists(results):
                 done += read_results(results)
-            if finished.returncode != 0:
-                lines = [line for line in finished.stderr.strip().splitlines() if line.strip()]
+            if process.returncode != 0:
+                lines = [line for line in said.strip().splitlines() if line.strip()]
                 errors.append(f"model {model} failed: {lines[-1][:300] if lines else 'no message'}")
                 broken.add(model)
             if progress:

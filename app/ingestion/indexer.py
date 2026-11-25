@@ -91,11 +91,13 @@ def actions(index: str, path: str, prepare: Optional[Callable[[dict], dict]] = N
         yield {"_index": index, "_id": document["id"], "_source": document}
 
 
-def send(es, items: Iterable[dict]) -> int:
+def send(es, items: Iterable[dict], skip_missing: bool = False) -> int:
     sent = 0
     for ok, info in helpers.streaming_bulk(
             es.options(request_timeout=120), items, chunk_size=40, max_chunk_bytes=20 * 1024 * 1024, raise_on_error=False):
         if not ok:
+            if skip_missing and (info.get("update") or {}).get("status") == 404:
+                continue
             raise IndexError_(f"elasticsearch refused a document: {str(info)[:300]}")
         sent += 1
     return sent
@@ -112,7 +114,7 @@ def update_tokens(es, index: str, documents: Iterable[dict]) -> int:
          "doc": {"tokens": document["tokens"], "annotations": document["annotations"]}}
         for document in documents if document.get("tokens")
     )
-    return send(es, items)
+    return send(es, items, skip_missing=True)
 
 
 def rebuild(es, alias: str, texts: Iterable[Tuple[str, str]], prepare: Optional[Callable[[dict], dict]] = None,

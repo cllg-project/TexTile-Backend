@@ -73,10 +73,23 @@ def lemma_python() -> str:
     return os.getenv("LEMMA_PYTHON", "")
 
 
+def lemma_device() -> str:
+    return os.getenv("LEMMA_DEVICE", "cpu")
+
+
 def lemma_models() -> dict:
     raw = os.getenv("LEMMA_MODELS", "grc=grc,lat=lasla,fro=fro")
     pairs = (item.split("=", 1) for item in raw.split(",") if "=" in item)
     return {lang.strip(): model.strip() for lang, model in pairs}
+
+
+def lemma_threads() -> int:
+    value = os.getenv("LEMMA_THREADS", "").strip()
+    return max(0, int(value)) if value else 0
+
+
+def lemma_nice() -> int:
+    return max(0, min(19, int(os.getenv("LEMMA_NICE", "10") or 0)))
 
 
 def guess_lang(identifier: str) -> str:

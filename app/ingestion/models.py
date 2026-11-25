@@ -26,6 +26,7 @@ class Corpus(db.Model):
     rank = db.Column(db.Integer, nullable=False, default=0)
     commit = db.Column(db.String)
     root = db.Column(db.String)
+    lemmas = db.Column(db.Boolean, nullable=False, default=False)
     created = db.Column(db.DateTime, default=now)
     updated = db.Column(db.DateTime, default=now, onupdate=now)
 
@@ -34,6 +35,7 @@ class Corpus(db.Model):
             "name": self.name, "kind": self.kind, "source": self.source, "ref": self.ref,
             "catalog": self.catalog, "only": self.only, "xsl": self.xsl or [], "params": self.params or {},
             "rank": self.rank, "commit": self.commit, "root": self.root,
+            "lemmas": bool(self.lemmas),
             "updated": self.updated.isoformat() if self.updated else None,
         }
 
@@ -150,3 +152,4 @@ class Job(db.Model):
             data["options"] = self.options or {}
             data["report"] = self.report or {}
         return data
+

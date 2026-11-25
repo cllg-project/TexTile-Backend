@@ -68,7 +68,7 @@ def get_corpus(name: str) -> Corpus:
 
 def save_corpus(name: str, source: str, catalog_path: str, kind: str = "internal", ref: Optional[str] = None,
                 xsl: Optional[List[str]] = None, params: Optional[dict] = None, rank: Optional[int] = None,
-                only: Optional[str] = None) -> Corpus:
+                only: Optional[str] = None, with_lemmas: Optional[bool] = None) -> Corpus:
     if kind not in config.KINDS:
         raise IngestError(f"kind must be one of {', '.join(config.KINDS)}")
     if not name or not name.replace("-", "").replace("_", "").isalnum():
@@ -86,6 +86,8 @@ def save_corpus(name: str, source: str, catalog_path: str, kind: str = "internal
         corpus = Corpus(name=name)
     corpus.source, corpus.catalog, corpus.kind, corpus.ref = source, catalog_path or "", kind, ref or None
     corpus.xsl, corpus.params, corpus.only = list(xsl or []), dict(params or {}), only or None
+    if with_lemmas is not None:
+        corpus.lemmas = bool(with_lemmas)
     if rank is not None:
         corpus.rank = rank
     db.session.add(corpus)
@@ -418,9 +420,15 @@ def push_tokens(rows: List[Text], corpora: Dict[int, Corpus], tracker: Tracker) 
     return sent
 
 
+def untagged(corpus: Optional[Corpus] = None) -> List[Text]:
+    corpora = corpus_names()
+    wanted = {corpus.id} if corpus is not None else {key for key, item in corpora.items() if item.lemmas}
+    return [row for row in pending_rows(corpus) if row.corpus_id in wanted and row.lemmas != row.derived]
+
+
 def lemmatise(corpus: Optional[Corpus], tracker: Tracker, report: dict, index: bool = True, tagging: bool = True) -> None:
     corpora = corpus_names()
-    rows = [row for row in pending_rows(corpus) if row.lemmas != row.derived]
+    rows = untagged(corpus)
     tasks = lemma_tasks(rows, corpora) if tagging else {}
     tracker.step("lemmas", sum(len(items) for items in tasks.values()))
     tagged, errors = 0, []
@@ -481,7 +489,7 @@ def check(name: str, ref: Optional[str] = None, callback: Optional[Callable] = N
 
 
 def run(name: str, ref: Optional[str] = None, workers: Optional[int] = None, force: bool = False, index: bool = True,
-        with_lemmas: bool = False, callback: Optional[Callable[[str, int, int], None]] = None) -> dict:
+        with_lemmas: Optional[bool] = None, callback: Optional[Callable[[str, int, int], None]] = None) -> dict:
     corpus = get_corpus(name)
     workers = config.workers() if workers is None else workers
     report: dict = {"corpus": name, "errors": [], "seconds": {}}
@@ -530,14 +538,8 @@ def run(name: str, ref: Optional[str] = None, workers: Optional[int] = None, for
             report["errors"].append(f"index: {type(error).__name__}: {str(error)[:300]}")
         timed("index", started)
 
-    if with_lemmas:
-        started = time.time()
-        try:
-            lemmatise(corpus, tracker, report, index=index and not report["errors"])
-        except Exception as error:
-            db.session.rollback()
-            report["errors"].append(f"lemmas: {type(error).__name__}: {str(error)[:300]}")
-        timed("lemmas", started)
+    if (corpus.lemmas if with_lemmas is None else with_lemmas) and index and not report["errors"]:
+        report["next"] = [{"corpus": corpus.name, "action": "lemmas", "options": {}}]
     return report
 
 
@@ -649,5 +651,6 @@ def summary(corpus: Corpus) -> dict:
     live = Text.query.filter(Text.corpus_id == corpus.id, Text.state.isnot(None))
     chunked = live.filter(Text.derived.isnot(None))
     indexed = chunked.filter(Text.indexed == Text.derived).count()
+    tagged = chunked.filter(Text.lemmas == Text.derived).count()
     return {**corpus.json(), "texts": dict(counts), "live": live.count(), "chunked": chunked.count(), "indexed": indexed,
-            "check": last_check(corpus), "zip": uploaded(corpus)}
+            "lemmatised": tagged, "check": last_check(corpus), "zip": uploaded(corpus)}

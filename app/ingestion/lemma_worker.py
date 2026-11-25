@@ -1,6 +1,7 @@
 import argparse
 import importlib
 import json
+import os
 import sys
 import unicodedata
 
@@ -9,12 +10,33 @@ def nfkc(value):
     return unicodedata.normalize("NFKC", value)
 
 
+LEAN = ("grc", "frm", "dum", "occ_cont", "osp")
+
+
+def lean(model):
+    from pie.utils import model_spec
+    from pie_extended.cli.utils import get_model
+
+    if model not in LEAN:
+        return None
+    kept = [(path, tasks) for path, tasks in model_spec(get_model(model).Models) if {task.lower() for task in tasks} & {"lemma", "pos"}]
+    return "".join(f"<{path},{','.join(tasks)}>" for path, tasks in kept) or None
+
+
+def builtin(model, device, batch_size):
+    from pie_extended.cli.utils import check, download, get_addons, get_tagger
+
+    if not check(model):
+        for _ in download(model):
+            pass
+        get_addons(model)
+    tagger = get_tagger(model, batch_size=batch_size, device=device, model_path=lean(model))
+    return tagger, importlib.import_module(f"pie_extended.models.{model}.imports").get_iterator_and_processor()
+
+
 class Tagger:
     def __init__(self, model, device="cpu", batch_size=16):
-        from pie_extended.cli.utils import get_tagger
-        self.tagger = get_tagger(model, batch_size=batch_size, device=device, model_path=None)
-        self.iterator, self.processor = importlib.import_module(
-            f"pie_extended.models.{model}.imports").get_iterator_and_processor()
+        self.tagger, (self.iterator, self.processor) = builtin(model, device, batch_size)
 
     def tag(self, text):
         rows = self.tagger.tag_str(nfkc(text), iterator=self.iterator, processor=self.processor)
@@ -27,7 +49,15 @@ def main():
     parser.add_argument("tasks")
     parser.add_argument("results")
     parser.add_argument("--device", default="cpu")
+    parser.add_argument("--threads", type=int, default=0)
+    parser.add_argument("--nice", type=int, default=0)
     args = parser.parse_args()
+    if args.nice and hasattr(os, "nice"):
+        os.nice(args.nice)
+    if args.threads:
+        import torch
+
+        torch.set_num_threads(args.threads)
     tagger = Tagger(args.model, device=args.device)
     done = 0
     with open(args.tasks, encoding="utf-8") as tasks, open(args.results, "a", encoding="utf-8") as results:
