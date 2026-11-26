@@ -111,7 +111,7 @@ def add_citation(path: str, limit: int) -> Optional[str]:
     if header is None or body is None or root.xpath("t:teiHeader//t:refsDecl/t:citeStructure", namespaces=ns):
         return None
     text = words_of(body)
-    if not text or len(text.split()) > limit:
+    if not text:
         return None
 
     def unit(element) -> bool:
@@ -125,8 +125,10 @@ def add_citation(path: str, limit: int) -> Optional[str]:
         match = f"{xpath_of(units[0].getparent())}/*[{kinds}]"
         kind = "line" if all(etree.QName(item).localname == "l" for item in units) else "paragraph"
         note = f"cited by {kind}"
-    else:
+    elif len(text.split()) <= limit:
         match, kind, note = "/TEI/text/body", "text", "cited as one unit"
+    else:
+        return None
     encoding = header.find("t:encodingDesc", ns)
     if encoding is None:
         encoding = etree.Element(f"{{{TEI}}}encodingDesc")
