@@ -181,3 +181,24 @@ class Job(db.Model):
             data["report"] = self.report or {}
         return data
 
+
+class Change(db.Model):
+    __tablename__ = "ingest_change"
+
+    id = db.Column(db.Integer, primary_key=True)
+    kind = db.Column(db.String, nullable=False)
+    node = db.Column(db.String, nullable=False, index=True)
+    field = db.Column(db.String)
+    target = db.Column(db.String)
+    value = db.Column(JSON)
+    before = db.Column(JSON)
+    status = db.Column(db.String, nullable=False, default="pending", index=True)
+    corpora = db.Column(JSON)
+    source = db.Column(db.String, nullable=False, default="editor")
+    user_id = db.Column(db.Integer)
+    user = db.Column(db.String)
+    message = db.Column(db.Text)
+    jobs = db.Column(JSON)
+    created = db.Column(db.DateTime, default=now)
+    updated = db.Column(db.DateTime, default=now, onupdate=now)
+    applied = db.Column(db.DateTime)

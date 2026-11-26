@@ -577,20 +577,22 @@ def below(identifiers: Iterable[str]) -> set:
     return {identifier for identifier, key in ids.items() if key in keep}
 
 
-def refresh(nodes: Optional[List[str]] = None, callback: Optional[Callable[[str, int, int], None]] = None) -> dict:
-    report: dict = {"corpus": None, "errors": [], "seconds": {}}
+def refresh(nodes: Optional[List[str]] = None, callback: Optional[Callable[[str, int, int], None]] = None,
+            name: Optional[str] = None) -> dict:
+    corpus = get_corpus(name) if name else None
+    report: dict = {"corpus": name, "errors": [], "seconds": {}}
     tracker = Tracker(callback, report)
     started = time.time()
     tracker.step("chunks")
     corpora = corpus_names()
     wanted = below(nodes) if nodes else None
-    rows = [row for row in pending_rows() if wanted is None or row.identifier in wanted]
+    rows = [row for row in pending_rows(corpus) if wanted is None or row.identifier in wanted]
     report["chunks"] = {"texts": len(rows), "restamped": stamp(rows, corpora)}
     db.session.commit()
     report["seconds"]["chunks"] = round(time.time() - started, 1)
     started = time.time()
     try:
-        push(None, tracker, report)
+        push(corpus, tracker, report)
     except Exception as error:
         db.session.rollback()
         report["errors"].append(f"index: {type(error).__name__}: {str(error)[:300]}")

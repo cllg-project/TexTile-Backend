@@ -8,7 +8,7 @@ from werkzeug.utils import secure_filename
 
 from dapytains.app.database import db
 
-from . import catalog, config, edits, jobs, pipeline, sources, taggers
+from . import catalog, changes, config, edits, jobs, pipeline, sources, taggers
 from .models import Corpus, Job, Text
 from .preview import preview
 
@@ -234,12 +234,16 @@ def nodes_route():
                                 max(1, request.args.get("page", 1, type=int)), size))
 
 
+def node_view(identifier: str) -> dict:
+    return {**edits.detail(identifier), **changes.extras(identifier)}
+
+
 @blueprint.get("/node")
 @admin
 def node_route():
     if not request.args.get("id"):
         return message("missing: id", 400)
-    return jsonify(edits.detail(request.args["id"]))
+    return jsonify(node_view(request.args["id"]))
 
 
 @blueprint.put("/node")
@@ -249,13 +253,73 @@ def save_node_route():
     data = request.get_json(silent=True) or {}
     if not identifier:
         return message("missing: id", 400)
-    edits.save(identifier, data.get("fields") or {}, data.get("drop") or [])
     parents = data.get("parents") or {}
+    if data.get("stage"):
+        changes.stage(identifier, data.get("fields") or {}, data.get("drop") or [], parents)
+        db.session.commit()
+        return jsonify({**node_view(identifier), "staged": True})
+    before = edits.fields_of(catalog.current_data(edits.find(identifier)))
+    edits.save(identifier, data.get("fields") or {}, data.get("drop") or [])
     if any(parents.get(key) for key in ("add", "remove", "reset")):
         edits.move(identifier, parents.get("add") or [], parents.get("remove") or [], parents.get("reset") or [])
     db.session.commit()
     job = jobs.refresh_later([identifier])
-    return jsonify({**edits.detail(identifier), "job": job.id})
+    scope = changes.Scope()
+    changes.log_saved(identifier, before, edits.fields_of(catalog.current_data(edits.find(identifier))), "api", job, scope)
+    for key, want in (("add", True), ("remove", False), ("reset", None)):
+        for other in parents.get(key) or []:
+            changes.log(identifier, "parent", "api", job, scope, target=other, value={"want": want})
+    db.session.commit()
+    return jsonify({**node_view(identifier), "job": job.id})
+
+
+@blueprint.post("/node")
+@admin
+def create_node_route():
+    data = request.get_json(silent=True) or {}
+    made = changes.create(data.get("identifier") or "", data.get("title") or "", data.get("parent") or None)
+    db.session.commit()
+    return jsonify(node_view(made.identifier)), 201
+
+
+@blueprint.delete("/node")
+@admin
+def remove_node_route():
+    if not request.args.get("id"):
+        return message("missing: id", 400)
+    changes.remove(request.args["id"])
+    db.session.commit()
+    return jsonify({"removed": request.args["id"]})
+
+
+@blueprint.get("/tree")
+@admin
+def tree_route():
+    return jsonify(changes.tree())
+
+
+@blueprint.get("/changes")
+@admin
+def changes_route():
+    state = request.args.get("state", "pending")
+    limit = min(1000, max(1, request.args.get("limit", 300, type=int)))
+    return jsonify(changes.listing("pending" if state == "pending" else "done", limit))
+
+
+@blueprint.post("/changes/apply")
+@admin
+def apply_changes_route():
+    data = request.get_json(silent=True) or {}
+    return jsonify(changes.apply(data.get("ids") or None))
+
+
+@blueprint.post("/changes/cancel")
+@admin
+def cancel_changes_route():
+    data = request.get_json(silent=True) or {}
+    if not data.get("ids"):
+        return message("missing: ids", 400)
+    return jsonify({"cancelled": changes.cancel(data["ids"])})
 
 
 @blueprint.get("/edits")
@@ -285,12 +349,17 @@ def metadata_import_route():
     except UnicodeDecodeError:
         text = raw.decode("latin-1")
     found = edits.plan(text)
-    changes = found.pop("changes")
+    planned = found.pop("changes")
     if request.form.get("dry") in ("1", "true", "yes") or found.get("error"):
         return jsonify({**found, "applied": False})
-    done = edits.apply(changes)
+    before = {identifier: edits.fields_of(catalog.current_data(edits.find(identifier))) for identifier in planned}
+    done = edits.apply(planned)
     db.session.commit()
     job = jobs.refresh_later(done) if done else None
+    scope = changes.Scope()
+    for identifier in done:
+        changes.log_saved(identifier, before[identifier], edits.fields_of(catalog.current_data(edits.find(identifier))), "csv", job, scope)
+    db.session.commit()
     return jsonify({**found, "applied": True, "nodes": len(done), "job": job.id if job else None})
 
 

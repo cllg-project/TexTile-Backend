@@ -84,6 +84,18 @@ def refresh_later(nodes) -> Job:
     return enqueue(None, "refresh", {"nodes": nodes})
 
 
+def refresh_corpus(corpus: str, nodes) -> Job:
+    nodes = sorted(set(nodes))
+    waiting = Job.query.filter_by(action="refresh", corpus=corpus, status="queued").order_by(Job.id).first()
+    if waiting is not None:
+        known = (waiting.options or {}).get("nodes")
+        if known is not None:
+            waiting.options = {"nodes": sorted(set(known) | set(nodes))}
+            db.session.commit()
+        return waiting
+    return enqueue(corpus, "refresh", {"nodes": nodes})
+
+
 def follow(item: dict, after: int) -> Job:
     options = item.get("options") or {}
     for same in Job.query.filter_by(corpus=item.get("corpus"), action=item["action"], status="queued").order_by(Job.id):
@@ -107,7 +119,7 @@ def run_action(job: Job, callback) -> dict:
     if job.action == "lemmas":
         return pipeline.tag(job.corpus, callback=callback, tagging=not options.get("stored"))
     if job.action == "refresh":
-        return pipeline.refresh(options.get("nodes"), callback=callback)
+        return pipeline.refresh(options.get("nodes"), callback=callback, name=job.corpus)
     return pipeline.remove(job.corpus, callback=callback)
 
 
