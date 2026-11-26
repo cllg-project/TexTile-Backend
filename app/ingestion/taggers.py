@@ -1,0 +1,175 @@
+import hashlib
+import json
+import os
+import re
+import shutil
+import tarfile
+from typing import Dict, Iterable, List, Optional, Tuple
+
+from dapytains.app.database import db
+
+from . import config
+from .manifest import combine
+from .models import Corpus, LemmaDefault, LemmaModel
+
+BUILTIN = {
+    "grc": ("grc", "Ancient Greek"),
+    "lasla": ("lat", "Latin, LASLA"),
+    "fro": ("fro", "Old French"),
+    "frm": ("frm", "Middle French"),
+    "freem": ("fr", "Early modern French"),
+    "fr": ("fr", "Classical and modern French"),
+    "dum": ("dum", "Middle Dutch"),
+    "occ_cont": ("oci", "Contemporary Occitan"),
+    "osp": ("osp", "Old Castilian"),
+}
+NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{1,40}$")
+LANG = re.compile(r"^[a-z]{2,8}$")
+
+
+class ModelError(Exception):
+    pass
+
+
+def catalogue() -> List[dict]:
+    found = [{"name": name, "lang": lang, "kind": "builtin", "label": label} for name, (lang, label) in BUILTIN.items()]
+    return found + [row.json() for row in LemmaModel.query.order_by(LemmaModel.name)]
+
+
+def chosen() -> Dict[str, str]:
+    found = dict(config.lemma_models())
+    found.update({row.lang: row.model for row in LemmaDefault.query})
+    return found
+
+
+def models_for(corpus: Optional[Corpus]) -> Dict[str, str]:
+    return {**chosen(), **((corpus.models or {}) if corpus is not None else {})}
+
+
+def key_of(name: Optional[str], uploaded: Optional[Dict[str, LemmaModel]] = None) -> Optional[str]:
+    if not name:
+        return None
+    if name in BUILTIN:
+        return name
+    row = (uploaded or {}).get(name) if uploaded is not None else LemmaModel.query.filter_by(name=name).first()
+    return f"custom-{row.name}-{row.sha[:8]}" if row is not None else None
+
+
+def keys_for(corpus: Optional[Corpus]) -> Dict[str, str]:
+    uploaded = {row.name: row for row in LemmaModel.query}
+    keys = {lang: key_of(name, uploaded) for lang, name in models_for(corpus).items()}
+    return {lang: key for lang, key in keys.items() if key}
+
+
+def keys_by_corpus(corpora: Dict[int, Corpus]) -> Dict[int, Dict[str, str]]:
+    return {key: keys_for(corpus) for key, corpus in corpora.items()}
+
+
+def stamp(derived: Optional[str], keys: Dict[str, str]) -> Optional[str]:
+    return combine(derived, json.dumps(keys, sort_keys=True)) if derived else None
+
+
+def specs(keys: Iterable[str]) -> Dict[str, dict]:
+    out = {}
+    for row in LemmaModel.query:
+        key = f"custom-{row.name}-{row.sha[:8]}"
+        if key in keys:
+            folder = config.path("models", row.name, row.sha[:8])
+            out[key] = {"base": row.base, "files": [{"path": os.path.join(folder, item["file"]), "tasks": item.get("tasks") or []}
+                                                     for item in row.files]}
+    return out
+
+
+def clean_tasks(value) -> List[str]:
+    items = value if isinstance(value, list) else str(value or "").replace(";", ",").split(",")
+    return [item.strip() for item in items if item and item.strip()]
+
+
+def save(name: str, lang: str, base: str, files: List[Tuple[str, object, List[str]]], note: str = "") -> LemmaModel:
+    name, lang = (name or "").strip().lower(), (lang or "").strip().lower()
+    if not NAME.match(name) or name in BUILTIN:
+        raise ModelError("the name takes 2 to 41 small letters, digits, - and _, and not the name of a built in model")
+    if not LANG.match(lang):
+        raise ModelError("the language is a code like lat, grc or fro")
+    if base not in BUILTIN:
+        raise ModelError(f"the base must be one of {', '.join(BUILTIN)}")
+    if not files:
+        raise ModelError("send at least one model file")
+    staging = config.path("models", name, "upload")
+    shutil.rmtree(staging, ignore_errors=True)
+    os.makedirs(staging)
+    digest, kept = hashlib.sha256(), []
+    try:
+        for filename, stream, tasks in files:
+            filename = os.path.basename(filename or "")
+            if not filename.endswith(".tar"):
+                raise ModelError(f"{filename or 'a file'} is not a pie model, those end with .tar")
+            target = os.path.join(staging, filename)
+            with open(target, "wb") as out:
+                while chunk := stream.read(1024 * 1024):
+                    digest.update(chunk)
+                    out.write(chunk)
+            if not tarfile.is_tarfile(target):
+                raise ModelError(f"{filename} cannot be read as a pie model")
+            kept.append({"file": filename, "tasks": tasks})
+            digest.update(json.dumps(tasks).encode("utf-8"))
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    sha = digest.hexdigest()
+    final = config.path("models", name, sha[:8])
+    row = LemmaModel.query.filter_by(name=name).first() or LemmaModel(name=name)
+    old = row.sha[:8] if row.sha else None
+    shutil.rmtree(final, ignore_errors=True)
+    os.replace(staging, final)
+    row.lang, row.base, row.files, row.sha, row.note = lang, base, kept, sha, (note or "").strip() or None
+    db.session.add(row)
+    db.session.commit()
+    if old and old != sha[:8]:
+        shutil.rmtree(config.path("models", name, old), ignore_errors=True)
+    return row
+
+
+def remove(name: str) -> None:
+    row = LemmaModel.query.filter_by(name=name).first()
+    if row is None:
+        raise ModelError(f"unknown model: {name}")
+    LemmaDefault.query.filter_by(model=name).delete()
+    for corpus in Corpus.query:
+        if name in (corpus.models or {}).values():
+            corpus.models = {lang: model for lang, model in corpus.models.items() if model != name}
+    db.session.delete(row)
+    db.session.commit()
+    shutil.rmtree(config.path("models", name), ignore_errors=True)
+
+
+def known(name: str) -> bool:
+    return name in BUILTIN or LemmaModel.query.filter_by(name=name).first() is not None
+
+
+def set_defaults(choices: Dict[str, Optional[str]]) -> Dict[str, str]:
+    for lang, name in choices.items():
+        lang = (lang or "").strip().lower()
+        if not LANG.match(lang):
+            raise ModelError(f"not a language code: {lang}")
+        LemmaDefault.query.filter_by(lang=lang).delete()
+        if name:
+            if not known(name):
+                raise ModelError(f"unknown model: {name}")
+            db.session.add(LemmaDefault(lang=lang, model=name))
+    db.session.commit()
+    return chosen()
+
+
+def clean_models(value) -> Dict[str, str]:
+    out = {}
+    for lang, name in (value or {}).items():
+        lang, name = str(lang).strip().lower(), str(name or "").strip()
+        if not name:
+            continue
+        if not LANG.match(lang):
+            raise ModelError(f"not a language code: {lang}")
+        if not known(name):
+            raise ModelError(f"unknown model: {name}")
+        out[lang] = name
+    return out

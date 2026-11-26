@@ -10,7 +10,7 @@ from typing import Callable, Dict, Iterable, Iterator, List, Optional
 
 from dapytains.app.database import Collection, db
 
-from . import catalog, config, indexer, lemmas, metadata, sources
+from . import catalog, config, indexer, lemmas, metadata, sources, taggers
 from .export import derive_text, read_documents
 from .manifest import combine, file_sha, files_sha, name_sha
 from .models import Corpus, Job, Text
@@ -68,7 +68,7 @@ def get_corpus(name: str) -> Corpus:
 
 def save_corpus(name: str, source: str, catalog_path: str, kind: str = "internal", ref: Optional[str] = None,
                 xsl: Optional[List[str]] = None, params: Optional[dict] = None, rank: Optional[int] = None,
-                only: Optional[str] = None, with_lemmas: Optional[bool] = None) -> Corpus:
+                only: Optional[str] = None, with_lemmas: Optional[bool] = None, models: Optional[dict] = None) -> Corpus:
     if kind not in config.KINDS:
         raise IngestError(f"kind must be one of {', '.join(config.KINDS)}")
     if not name or not name.replace("-", "").replace("_", "").isalnum():
@@ -88,6 +88,11 @@ def save_corpus(name: str, source: str, catalog_path: str, kind: str = "internal
     corpus.xsl, corpus.params, corpus.only = list(xsl or []), dict(params or {}), only or None
     if with_lemmas is not None:
         corpus.lemmas = bool(with_lemmas)
+    if models is not None:
+        try:
+            corpus.models = taggers.clean_models(models)
+        except taggers.ModelError as error:
+            raise IngestError(str(error))
     if rank is not None:
         corpus.rank = rank
     db.session.add(corpus)
@@ -355,19 +360,20 @@ def push(corpus: Optional[Corpus], tracker: Tracker, report: dict) -> None:
         row.indexed = None
     db.session.commit()
     rows = [row for row in pending_rows(corpus) if row.indexed != row.derived]
+    keys = taggers.keys_by_corpus(corpora)
     tracker.step("index", len(rows))
     for number, row in enumerate(rows, 1):
-        missing = Counter()
+        missing, mine = Counter(), keys[row.corpus_id]
 
         def prepare(document: dict) -> dict:
-            document = lemmas.attach(document)
-            if lemmas.model_for(document) and not document.get("tokens"):
+            document = lemmas.attach(document, mine)
+            if lemmas.model_for(document, mine) and not document.get("tokens"):
                 missing["tokens"] += 1
             return document
 
         counts["documents"] += indexer.replace_text(es, name, row.identifier, docs_path(corpora[row.corpus_id], row.identifier), prepare)
         row.indexed = row.derived
-        row.lemmas = None if missing["tokens"] else row.derived
+        row.lemmas = None if missing["tokens"] else taggers.stamp(row.derived, mine)
         counts["texts"] += 1
         if number % 20 == 0:
             db.session.commit()
@@ -385,7 +391,8 @@ def rebuild(tracker: Tracker, report: dict) -> None:
     db.session.commit()
     rows = pending_rows()
     tracker.step("index", len(rows))
-    texts = [(row.identifier, docs_path(corpora[row.corpus_id], row.identifier)) for row in rows]
+    keys = taggers.keys_by_corpus(corpora)
+    texts = [(row.identifier, docs_path(corpora[row.corpus_id], row.identifier), keys[row.corpus_id]) for row in rows]
     result = indexer.rebuild(es, config.CHUNKS_INDEX, texts, lemmas.attach, lambda done: tracker.at(done))
     for row in rows:
         row.indexed = row.derived
@@ -395,8 +402,9 @@ def rebuild(tracker: Tracker, report: dict) -> None:
 
 def lemma_tasks(rows: Iterable[Text], corpora: Dict[int, Corpus]) -> Dict[str, Dict[str, str]]:
     tasks: Dict[str, Dict[str, str]] = {}
+    keys = taggers.keys_by_corpus(corpora)
     for row in rows:
-        found = lemmas.pending(read_documents(docs_path(corpora[row.corpus_id], row.identifier)))
+        found = lemmas.pending(read_documents(docs_path(corpora[row.corpus_id], row.identifier)), keys[row.corpus_id])
         for model, items in found.items():
             tasks.setdefault(model, {}).update(items)
     return tasks
@@ -405,15 +413,16 @@ def lemma_tasks(rows: Iterable[Text], corpora: Dict[int, Corpus]) -> Dict[str, D
 def push_tokens(rows: List[Text], corpora: Dict[int, Corpus], tracker: Tracker) -> int:
     es = indexer.client()
     name = indexer.ensure(es, config.CHUNKS_INDEX)
-    sent = 0
+    sent, keys = 0, taggers.keys_by_corpus(corpora)
     tracker.step("tokens", len(rows))
     for row in rows:
-        documents = [lemmas.attach(doc) for doc in read_documents(docs_path(corpora[row.corpus_id], row.identifier))]
-        complete = all(doc.get("tokens") for doc in documents if lemmas.model_for(doc))
+        mine = keys[row.corpus_id]
+        documents = [lemmas.attach(doc, mine) for doc in read_documents(docs_path(corpora[row.corpus_id], row.identifier))]
+        complete = all(doc.get("tokens") for doc in documents if lemmas.model_for(doc, mine))
         if row.indexed == row.derived:
             sent += indexer.update_tokens(es, name, documents)
             if complete:
-                row.lemmas = row.derived
+                row.lemmas = taggers.stamp(row.derived, mine)
         tracker.tick()
     db.session.commit()
     es.indices.refresh(index=name)
@@ -422,8 +431,9 @@ def push_tokens(rows: List[Text], corpora: Dict[int, Corpus], tracker: Tracker) 
 
 def untagged(corpus: Optional[Corpus] = None) -> List[Text]:
     corpora = corpus_names()
+    keys = taggers.keys_by_corpus(corpora)
     wanted = {corpus.id} if corpus is not None else {key for key, item in corpora.items() if item.lemmas}
-    return [row for row in pending_rows(corpus) if row.corpus_id in wanted and row.lemmas != row.derived]
+    return [row for row in pending_rows(corpus) if row.corpus_id in wanted and row.lemmas != taggers.stamp(row.derived, keys[row.corpus_id])]
 
 
 def lemmatise(corpus: Optional[Corpus], tracker: Tracker, report: dict, index: bool = True, tagging: bool = True) -> None:
@@ -434,7 +444,7 @@ def lemmatise(corpus: Optional[Corpus], tracker: Tracker, report: dict, index: b
     tagged, errors = 0, []
     if tasks:
         try:
-            tagged, errors = lemmas.run(tasks, lambda done, total: tracker.at(done, total))
+            tagged, errors = lemmas.run(tasks, lambda done, total: tracker.at(done, total), specs=taggers.specs(tasks))
         except lemmas.LemmaError as error:
             errors = [str(error)]
     report["lemmas"] = {"tagged": tagged, "models": {model: len(items) for model, items in tasks.items()}}
@@ -588,6 +598,28 @@ def refresh(nodes: Optional[List[str]] = None, callback: Optional[Callable[[str,
     return report
 
 
+def try_model(model: str, text: str, callback: Optional[Callable[[str, int, int], None]] = None) -> dict:
+    report: dict = {"corpus": None, "errors": [], "seconds": {}}
+    tracker = Tracker(callback, report)
+    started = time.time()
+    key = taggers.key_of(model)
+    if key is None:
+        raise IngestError(f"unknown model: {model}")
+    text = " ".join((text or "").split())[:2000]
+    if not text:
+        raise IngestError("give a short text to tag")
+    tracker.step("lemmas", 1)
+    name = lemmas.key(key, text)
+    try:
+        tagged, errors = lemmas.run({key: {name: text}}, specs=taggers.specs([key]))
+    except lemmas.LemmaError as error:
+        tagged, errors = 0, [str(error)]
+    report["try"] = {"model": model, "text": text, "tokens": lemmas.cached(key, text) or []}
+    report["errors"] += [f"lemmas: {error}" for error in errors]
+    report["seconds"]["lemmas"] = round(time.time() - started, 1)
+    return report
+
+
 def tag(name: Optional[str] = None, callback: Optional[Callable[[str, int, int], None]] = None, tagging: bool = True) -> dict:
     report: dict = {"corpus": name, "errors": [], "seconds": {}}
     started = time.time()
@@ -651,6 +683,7 @@ def summary(corpus: Corpus) -> dict:
     live = Text.query.filter(Text.corpus_id == corpus.id, Text.state.isnot(None))
     chunked = live.filter(Text.derived.isnot(None))
     indexed = chunked.filter(Text.indexed == Text.derived).count()
-    tagged = chunked.filter(Text.lemmas == Text.derived).count()
+    keys = taggers.keys_for(corpus)
+    tagged = sum(1 for row in chunked if row.lemmas == taggers.stamp(row.derived, keys))
     return {**corpus.json(), "texts": dict(counts), "live": live.count(), "chunked": chunked.count(), "indexed": indexed,
             "lemmatised": tagged, "check": last_check(corpus), "zip": uploaded(corpus)}

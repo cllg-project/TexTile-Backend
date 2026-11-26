@@ -524,7 +524,7 @@ def test_lemmas_are_tagged_once_and_sent_to_the_index(ingest, monkeypatch):
 
     calls = []
 
-    def fake_run(tasks, progress=None, shard=200):
+    def fake_run(tasks, progress=None, shard=200, specs=None):
         calls.append({model: len(items) for model, items in tasks.items()})
         for model, items in tasks.items():
             for name, text in items.items():

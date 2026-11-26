@@ -27,6 +27,7 @@ class Corpus(db.Model):
     commit = db.Column(db.String)
     root = db.Column(db.String)
     lemmas = db.Column(db.Boolean, nullable=False, default=False)
+    models = db.Column(JSON)
     created = db.Column(db.DateTime, default=now)
     updated = db.Column(db.DateTime, default=now, onupdate=now)
 
@@ -35,7 +36,7 @@ class Corpus(db.Model):
             "name": self.name, "kind": self.kind, "source": self.source, "ref": self.ref,
             "catalog": self.catalog, "only": self.only, "xsl": self.xsl or [], "params": self.params or {},
             "rank": self.rank, "commit": self.commit, "root": self.root,
-            "lemmas": bool(self.lemmas),
+            "lemmas": bool(self.lemmas), "models": self.models or {},
             "updated": self.updated.isoformat() if self.updated else None,
         }
 
@@ -116,6 +117,33 @@ class ParentEdit(db.Model):
     parent_id = db.Column(db.Integer, db.ForeignKey("collections.id"), primary_key=True)
     keep = db.Column(db.Boolean, nullable=False, default=True)
     updated = db.Column(db.DateTime, default=now, onupdate=now)
+
+
+class LemmaModel(db.Model):
+    __tablename__ = "ingest_model"
+
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String, nullable=False, unique=True)
+    lang = db.Column(db.String, nullable=False)
+    base = db.Column(db.String, nullable=False)
+    files = db.Column(JSON, nullable=False)
+    sha = db.Column(db.String, nullable=False)
+    note = db.Column(db.Text)
+    created = db.Column(db.DateTime, default=now)
+
+    def json(self) -> dict:
+        return {
+            "name": self.name, "lang": self.lang, "base": self.base, "kind": "upload", "note": self.note or "",
+            "files": [{"file": item["file"], "tasks": item.get("tasks") or []} for item in self.files or []],
+            "version": self.sha[:8], "created": self.created.isoformat() if self.created else None,
+        }
+
+
+class LemmaDefault(db.Model):
+    __tablename__ = "ingest_lemma_lang"
+
+    lang = db.Column(db.String, primary_key=True)
+    model = db.Column(db.String, nullable=False)
 
 
 class Job(db.Model):

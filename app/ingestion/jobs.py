@@ -102,6 +102,8 @@ def run_action(job: Job, callback) -> dict:
         return pipeline.check(job.corpus, ref=options.get("ref"), callback=callback)
     if job.action == "index":
         return pipeline.index(job.corpus, full=bool(options.get("rebuild")), workers=options.get("workers"), callback=callback)
+    if job.action == "lemmas" and options.get("try"):
+        return pipeline.try_model(options["try"], options.get("text") or "", callback=callback)
     if job.action == "lemmas":
         return pipeline.tag(job.corpus, callback=callback, tagging=not options.get("stored"))
     if job.action == "refresh":

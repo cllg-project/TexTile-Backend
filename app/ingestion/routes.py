@@ -8,7 +8,7 @@ from werkzeug.utils import secure_filename
 
 from dapytains.app.database import db
 
-from . import catalog, config, edits, jobs, pipeline, sources
+from . import catalog, config, edits, jobs, pipeline, sources, taggers
 from .models import Corpus, Job, Text
 from .preview import preview
 
@@ -38,7 +38,7 @@ def admin(view):
                 return message("sign in again, the session is over or the token is wrong", 401)
         try:
             return view(*args, **kwargs)
-        except (pipeline.IngestError, catalog.CatalogError, edits.EditError, sources.SourceError) as error:
+        except (pipeline.IngestError, catalog.CatalogError, edits.EditError, sources.SourceError, taggers.ModelError) as error:
             db.session.rollback()
             return message(str(error), 400)
     return wrapper
@@ -65,7 +65,7 @@ def save_corpus_route():
     corpus = pipeline.save_corpus(
         data["name"], data["source"], data.get("catalog") or "", kind=data.get("kind") or "internal", ref=data.get("ref"),
         xsl=data.get("xsl") or [], params=data.get("params") or {}, rank=data.get("rank"), only=data.get("only"),
-        with_lemmas=bool(data["lemmas"]) if "lemmas" in data else None)
+        with_lemmas=bool(data["lemmas"]) if "lemmas" in data else None, models=data.get("models") if "models" in data else None)
     return jsonify(pipeline.summary(corpus))
 
 
@@ -118,6 +118,48 @@ def upload_route(name):
 @admin
 def corpus_lemmas_route(name):
     return jsonify(jobs.enqueue(pipeline.get_corpus(name).name, "lemmas").json()), 202
+
+
+@blueprint.get("/models")
+@admin
+def models_route():
+    langs = sorted({row[0] for row in db.session.query(Text.lang).filter(Text.state.isnot(None), Text.lang.isnot(None)).distinct() if row[0]})
+    return jsonify({"models": taggers.catalogue(), "chosen": taggers.chosen(), "languages": langs, "bases": sorted(taggers.BUILTIN)})
+
+
+@blueprint.post("/models")
+@admin
+def save_model_route():
+    uploads = [item for item in request.files.getlist("file") if item and item.filename]
+    tasks = request.form.getlist("tasks")
+    files = [(item.filename, item.stream, taggers.clean_tasks(tasks[number]) if number < len(tasks) else [])
+             for number, item in enumerate(uploads)]
+    row = taggers.save(request.form.get("name"), request.form.get("lang"), request.form.get("base"), files, request.form.get("note") or "")
+    return jsonify(row.json())
+
+
+@blueprint.delete("/models/<name>")
+@admin
+def remove_model_route(name):
+    taggers.remove(name)
+    return jsonify({"ok": True})
+
+
+@blueprint.put("/models/chosen")
+@admin
+def choose_models_route():
+    return jsonify({"chosen": taggers.set_defaults(request.get_json(silent=True) or {})})
+
+
+@blueprint.post("/models/<name>/try")
+@admin
+def try_model_route(name):
+    if taggers.key_of(name) is None:
+        return message(f"unknown model: {name}", 400)
+    text = " ".join(str((request.get_json(silent=True) or {}).get("text") or "").split())[:2000]
+    if not text:
+        return message("give a short text to tag", 400)
+    return jsonify(jobs.enqueue(None, "lemmas", {"try": name, "text": text}).json()), 202
 
 
 @blueprint.get("/corpora/<name>/texts")

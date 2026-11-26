@@ -20,6 +20,8 @@ def steps(action: str, options: Optional[dict] = None, lemmas: bool = False) -> 
         names.remove("index")
     if action == "run" and lemmas and "index" in names:
         names.append("lemmas")
+    if action == "lemmas" and options.get("try"):
+        names = ["lemmas"]
     return names
 
 

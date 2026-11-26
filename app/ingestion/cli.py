@@ -8,7 +8,7 @@ from flask import current_app
 
 from dapytains.app.database import db
 
-from . import catalog, config, jobs, lemmas, pipeline, sources
+from . import catalog, config, jobs, lemmas, pipeline, sources, taggers
 from .models import Corpus, Job, Text
 from .preview import preview as preview_file
 
@@ -38,6 +38,8 @@ def show_report(job: Job) -> None:
     texts = report.get("texts") or {}
     if texts:
         click.echo("texts: " + ", ".join(f"{key} {value}" for key, value in sorted(texts.items())))
+    for item in (report.get("try") or {}).get("tokens") or []:
+        click.echo("  " + " ".join(str(part) for part in item))
     for key in ("catalog", "chunks", "index", "lemmas"):
         part = {name: value for name, value in (report.get(key) or {}).items() if not isinstance(value, (list, dict))}
         if part:
@@ -99,14 +101,16 @@ def launch(corpus, action, options, queue):
 @click.option("--rank", type=int, default=None, help="Lower rank wins when titles differ")
 @click.option("--only", default=None, help="Only take the texts whose path matches, for example data/tlg2062/*")
 @click.option("--lemmas/--no-lemmas", "with_lemmas", default=None, help="Tag lemma and pos after each ingestion")
-def add(name, source, catalog_path, kind, ref, xsl, param, rank, only, with_lemmas):
+@click.option("--model", "model", multiple=True, help="Lemma model for a language as lang=model, can be given several times")
+def add(name, source, catalog_path, kind, ref, xsl, param, rank, only, with_lemmas, model):
     """Register a corpus or change its settings"""
     params = dict(item.split("=", 1) for item in param if "=" in item)
     with current_app.app_context():
         db.create_all()
         try:
+            models = dict(item.split("=", 1) for item in model if "=" in item) if model else None
             corpus = pipeline.save_corpus(name, source, catalog_path, kind=kind, ref=ref, xsl=list(xsl), params=params, rank=rank,
-                                          only=only, with_lemmas=with_lemmas)
+                                          only=only, with_lemmas=with_lemmas, models=models)
         except pipeline.IngestError as error:
             fail(error)
         click.echo(f"corpus {corpus.name} saved with rank {corpus.rank}")
@@ -311,6 +315,82 @@ def worker(once, poll, lane):
         db.create_all()
         click.echo(f"{now()} worker ready for {lane or 'all'} jobs, looking every {poll:g} s")
         jobs.work(poll=poll, once=once, lane=lane, listener=listener, told=told)
+
+
+@ingest_group.group("model")
+def model_group():
+    """Lemma models"""
+    return
+
+
+@model_group.command("list")
+def model_list():
+    """List the models and the one used for each language"""
+    with current_app.app_context():
+        for item in taggers.catalogue():
+            click.echo(f"{item['name']} [{item['kind']}, {item['lang']}] {item.get('label') or item.get('base')}")
+        for lang, name in sorted(taggers.chosen().items()):
+            click.echo(f"  {lang} uses {name}")
+
+
+@model_group.command("add")
+@click.argument("name")
+@click.argument("files", nargs=-1, required=True, type=click.Path(exists=True, dir_okay=False))
+@click.option("--lang", required=True, help="Language code of the texts, for example lat")
+@click.option("--base", required=True, type=click.Choice(sorted(taggers.BUILTIN)), help="Built in model whose tokenizer is used")
+@click.option("--tasks", multiple=True, help="Tasks of each file in order, for example lemma,pos, all of them if left out")
+@click.option("--note", default="", help="A word about the model")
+def model_add(name, files, lang, base, tasks, note):
+    """Add or replace an uploaded model made of pie model files"""
+    with current_app.app_context():
+        db.create_all()
+        handles = [open(path, "rb") for path in files]
+        try:
+            items = [(path, handle, taggers.clean_tasks(tasks[number]) if number < len(tasks) else [])
+                     for number, (path, handle) in enumerate(zip(files, handles))]
+            row = taggers.save(name, lang, base, items, note)
+        except taggers.ModelError as error:
+            fail(error)
+        finally:
+            for handle in handles:
+                handle.close()
+        click.echo(f"model {row.name} saved, version {row.sha[:8]}")
+
+
+@model_group.command("default")
+@click.argument("lang")
+@click.argument("name", required=False)
+def model_default(lang, name):
+    """Pick the model of a language, no name goes back to LEMMA_MODELS"""
+    with current_app.app_context():
+        db.create_all()
+        try:
+            found = taggers.set_defaults({lang: name})
+        except taggers.ModelError as error:
+            fail(error)
+        click.echo(f"{lang} uses {found.get(lang.lower(), 'nothing')}")
+
+
+@model_group.command("remove")
+@click.argument("name")
+def model_remove(name):
+    """Remove an uploaded model"""
+    with current_app.app_context():
+        try:
+            taggers.remove(name)
+        except taggers.ModelError as error:
+            fail(error)
+        click.echo(f"model {name} removed")
+
+
+@model_group.command("try")
+@click.argument("name")
+@click.argument("text")
+@click.option("--queue", is_flag=True, help="Only queue the job for the worker")
+def model_try(name, text, queue):
+    """Tag a short text with a model"""
+    with current_app.app_context():
+        launch(None, "lemmas", {"try": name, "text": text}, queue)
 
 
 @ingest_group.command("preview")

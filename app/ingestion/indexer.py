@@ -117,13 +117,13 @@ def update_tokens(es, index: str, documents: Iterable[dict]) -> int:
     return send(es, items, skip_missing=True)
 
 
-def rebuild(es, alias: str, texts: Iterable[Tuple[str, str]], prepare: Optional[Callable[[dict], dict]] = None,
+def rebuild(es, alias: str, texts: Iterable[Tuple[str, str, dict]], prepare: Optional[Callable[[dict, dict], dict]] = None,
             progress: Optional[Callable[[int], None]] = None, keep: int = 1) -> dict:
     name = create(es, alias)
     count = 0
     try:
-        for done, (urn, path) in enumerate(texts, 1):
-            count += send(es, actions(name, path, prepare))
+        for done, (urn, path, keys) in enumerate(texts, 1):
+            count += send(es, actions(name, path, (lambda document, keys=keys: prepare(document, keys)) if prepare else None))
             if progress:
                 progress(done)
         es.indices.refresh(index=name)

@@ -46,8 +46,8 @@ def stacked(tokens: list) -> str:
     return " ".join("|".join(t) for t in tokens if re.search(r"\w", t[0]))
 
 
-def model_for(document: dict) -> Optional[str]:
-    return config.lemma_models().get(document.get("lang") or "")
+def model_for(document: dict, keys: Optional[Dict[str, str]] = None) -> Optional[str]:
+    return (config.lemma_models() if keys is None else keys).get(document.get("lang") or "")
 
 
 def key(model: str, text: str) -> str:
@@ -75,8 +75,8 @@ def store(model: str, name: str, tokens: list) -> None:
     os.replace(temporary, target)
 
 
-def attach(document: dict) -> dict:
-    model = model_for(document)
+def attach(document: dict, keys: Optional[Dict[str, str]] = None) -> dict:
+    model = model_for(document, keys)
     tokens = cached(model, document.get("text") or "") if model else None
     if tokens:
         leaves = [(leaf["ref"], leaf["text"]) for leaf in document.get("passages") or []]
@@ -86,10 +86,10 @@ def attach(document: dict) -> dict:
     return document
 
 
-def pending(documents: Iterable[dict]) -> Dict[str, Dict[str, str]]:
+def pending(documents: Iterable[dict], keys: Optional[Dict[str, str]] = None) -> Dict[str, Dict[str, str]]:
     tasks: Dict[str, Dict[str, str]] = {}
     for document in documents:
-        model, text = model_for(document), document.get("text") or ""
+        model, text = model_for(document, keys), document.get("text") or ""
         if model and text.strip() and cached(model, text) is None:
             tasks.setdefault(model, {})[key(model, text)] = text
     return tasks
@@ -133,7 +133,8 @@ def available() -> bool:
     return bool(config.lemma_python())
 
 
-def run(tasks: Dict[str, Dict[str, str]], progress: Optional[Callable[[int, int], None]] = None, shard: int = 200):
+def run(tasks: Dict[str, Dict[str, str]], progress: Optional[Callable[[int, int], None]] = None, shard: int = 200,
+        specs: Optional[Dict[str, dict]] = None):
     python = config.lemma_python()
     if not python:
         raise LemmaError("LEMMA_PYTHON is not set, lemmas need their own python environment")
@@ -145,7 +146,12 @@ def run(tasks: Dict[str, Dict[str, str]], progress: Optional[Callable[[int, int]
             if model in broken:
                 continue
             results = name + ".out"
-            command = [python, WORKER, model, name, results, "--device", config.lemma_device(),
+            target = model
+            if model in (specs or {}):
+                target = os.path.join(folder, f"{model}.json")
+                with open(target, "w", encoding="utf-8") as out:
+                    json.dump(specs[model], out)
+            command = [python, WORKER, target, name, results, "--name", model, "--device", config.lemma_device(),
                        "--nice", str(config.lemma_nice())] + (["--threads", str(config.lemma_threads())] if config.lemma_threads() else [])
             with open(results + ".log", "w+", encoding="utf-8") as log:
                 try:
