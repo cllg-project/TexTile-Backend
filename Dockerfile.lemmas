@@ -1,0 +1,33 @@
+# api image plus pie extended for the lemma worker
+FROM python:3.10-slim
+
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y \
+    gcc \
+    g++ \
+    curl \
+    git \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+ARG TORCH_VERSION=2.4.1
+ARG PIE_EXTENDED_VERSION=0.1.6
+RUN python -m venv /opt/pie \
+    && /opt/pie/bin/pip install --no-cache-dir --extra-index-url https://download.pytorch.org/whl/cpu \
+       "torch==${TORCH_VERSION}+cpu" "pie-extended==${PIE_EXTENDED_VERSION}"
+
+COPY app/ ./app/
+COPY assets/ ./assets/
+COPY gunicorn.conf.py .
+
+RUN mkdir -p cache data temp
+
+ENV FLASK_APP=app
+ENV FLASK_ENV=production
+ENV PYTHONPATH=/app
+ENV LEMMA_PYTHON=/opt/pie/bin/python
+
+CMD ["flask", "ingest", "worker", "--lane", "lemmas"]
