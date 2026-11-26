@@ -1,15 +1,16 @@
 import re
 import unicodedata
+from collections import Counter, OrderedDict
 from typing import Dict, Iterator, List, Optional
 
-from dapytains.app.database import db
+from dapytains.app.database import Collection, db
 from flask import Blueprint, jsonify, request
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from ..search_routes import hierarchy
 from ..search_routes.text import fold
 from . import config, indexer
-from .models import NodeSource, Text
+from .models import Corpus, NodeSource, Text
 
 blueprint = Blueprint("texts", __name__, url_prefix="/texts")
 
@@ -340,3 +341,318 @@ def scope_route(kind, identifier):
     if key is None or (kind == "edition") != snap.nodes[key].resource:
         return jsonify({"message": "unknown scope"}), 404
     return jsonify(scope_item(snap, parents_of(snap), key, live_texts()))
+
+
+def units_of(identifier: str) -> List[str]:
+    row = Collection.query.filter_by(identifier=identifier).first()
+    trees = (row.citeStructure or {}) if row is not None else {}
+    node = trees.get(row.default_tree or "default") if trees else None
+    node = node or (next(iter(trees.values()), None) if trees else None)
+    out = []
+    while isinstance(node, dict):
+        out.append(node.get("citeType") or "")
+        node = (node.get("citeStructure") or [None])[0]
+    return out
+
+
+def ancestors(identifier: str) -> List[dict]:
+    snap = hierarchy.snapshot()
+    key = snap.by_identifier.get(identifier)
+    if key is None:
+        return []
+    parents, out, seen = parents_of(snap), [], {key}
+    current = key
+    while True:
+        above = [item for item in parents.get(current, []) if item not in seen and snap.nodes[item].identifier != config.ROOT_ID]
+        if not above:
+            return list(reversed(out))
+        current = min(above)
+        seen.add(current)
+        out.append({"id": snap.nodes[current].identifier, "label": snap.nodes[current].title})
+
+
+def also_in(identifier: str, chain: List[dict]) -> List[dict]:
+    snap = hierarchy.snapshot()
+    parents, seen, out = parents_of(snap), {item["id"] for item in chain}, []
+    key = snap.by_identifier.get(identifier)
+    for item in ([key] + parents.get(key, [])) if key is not None else []:
+        for above in parents.get(item, []):
+            node = snap.nodes[above]
+            if node.identifier != config.ROOT_ID and not node.resource and node.identifier not in seen:
+                seen.add(node.identifier)
+                out.append({"id": node.identifier, "label": node.title})
+    return out
+
+
+def section_key(leaf: dict, index: int) -> str:
+    parents = leaf.get("parent_refs") or []
+    return parents[-1] if parents else f"chunk:{index}"
+
+
+def outline(es, urn: str, units: List[str]) -> dict:
+    sections: "OrderedDict[str, dict]" = OrderedDict()
+    toc: List[dict] = []
+    nodes: Dict[str, dict] = {}
+    words = 0
+    body = {"query": {"bool": {"filter": [{"term": {"text_urn": urn}}]}},
+            "_source": ["passages.ref", "passages.parent_refs", "chunk.index", "chunk.start", "chunk.end", "chunk.title", "words"]}
+    for hit in scroll(es, body, page=200):
+        source = hit["_source"]
+        chunk = source.get("chunk") or {}
+        index = chunk.get("index") or 0
+        words += source.get("words") or 0
+        for leaf in source.get("passages") or []:
+            key = section_key(leaf, index)
+            parents = leaf.get("parent_refs") or []
+            if key not in sections:
+                title = chunk.get("title") if chunk.get("start") == leaf.get("ref") else None
+                if parents:
+                    unit = units[len(parents) - 1] if len(parents) - 1 < len(units) else ""
+                    label = title or (f"{unit.capitalize()} {key}" if unit else key)
+                    ref = key
+                else:
+                    label, ref = title or f"{chunk.get('start')} – {chunk.get('end')}", f"{chunk.get('start')}–{chunk.get('end')}"
+                sections[key] = {"id": key, "ref": ref, "label": label, "chunks": [], "lines": 0}
+                chain = parents[:-1] if parents else []
+                level = toc
+                for depth, name in enumerate(chain):
+                    if name not in nodes:
+                        unit = units[depth] if depth < len(units) else ""
+                        nodes[name] = {"id": name, "ref": name, "label": f"{unit.capitalize()} {name}" if unit else name, "children": []}
+                        level.append(nodes[name])
+                    level = nodes[name]["children"]
+                level.append({"id": key, "ref": ref, "label": label})
+            if index not in sections[key]["chunks"]:
+                sections[key]["chunks"].append(index)
+            sections[key]["lines"] += 1
+    return {"sections": sections, "toc": toc, "words": words}
+
+
+@blueprint.get("/read/")
+def read_route():
+    urn = (request.args.get("text") or "").strip()
+    if not urn:
+        return jsonify({"message": "missing: text"}), 400
+    es = indexer.client()
+    try:
+        first = es.search(index=config.CHUNKS_INDEX, body={
+            "query": {"bool": {"filter": [{"term": {"text_urn": urn}}]}}, "size": 1, "sort": [{"chunk.index": "asc"}],
+            "_source": SOURCE + ["edition", "verse", "work.creator"]})["hits"]["hits"]
+        if not first:
+            return jsonify({"message": "this text is not in the index"}), 404
+        shape = outline(es, urn, units_of(urn))
+        sections = shape["sections"]
+        keys = list(sections)
+        wanted = request.args.get("sec") or ""
+        ref = request.args.get("ref") or ""
+        if wanted not in sections and ref:
+            found = es.search(index=config.CHUNKS_INDEX, body={
+                "query": {"bool": {"filter": [{"term": {"text_urn": urn}}, {"nested": {"path": "passages", "query": {"term": {"passages.ref": ref}}}}]}},
+                "size": 1, "_source": ["passages.ref", "passages.parent_refs", "chunk.index"]})["hits"]["hits"]
+            for hit in found:
+                for leaf in hit["_source"].get("passages") or []:
+                    if leaf.get("ref") == ref:
+                        wanted = section_key(leaf, (hit["_source"].get("chunk") or {}).get("index") or 0)
+        wanted = wanted if wanted in sections else (keys[0] if keys else "")
+        lines = []
+        if wanted:
+            hits = es.search(index=config.CHUNKS_INDEX, body={
+                "query": {"bool": {"filter": [{"term": {"text_urn": urn}}, {"terms": {"chunk.index": sections[wanted]["chunks"]}}]}},
+                "size": len(sections[wanted]["chunks"]), "sort": [{"chunk.index": "asc"}],
+                "_source": ["passages.ref", "passages.parent_refs", "passages.text", "chunk.index"]})["hits"]["hits"]
+            for hit in hits:
+                index = (hit["_source"].get("chunk") or {}).get("index") or 0
+                for leaf in hit["_source"].get("passages") or []:
+                    if section_key(leaf, index) == wanted:
+                        lines.append({"ref": leaf.get("ref"), "sec": wanted, "text": leaf.get("text") or ""})
+    except Exception as error:
+        return failed(error)
+    source = first[0]["_source"]
+    chain = ancestors(urn)
+    row = Text.query.filter(Text.identifier == urn, Text.state.isnot(None)).first()
+    corpus = db.session.get(Corpus, row.corpus_id) if row is not None else None
+    at = keys.index(wanted) if wanted in keys else -1
+    return jsonify({
+        **describe(source), "verse": bool(source.get("verse")), "edition": source.get("edition") or {},
+        "toc": shape["toc"], "sections": [{key: value for key, value in item.items() if key != "chunks"} for item in sections.values()],
+        "section": wanted, "prev": keys[at - 1] if at > 0 else None, "next": keys[at + 1] if 0 <= at < len(keys) - 1 else None,
+        "lines": lines, "words": shape["words"], "collections": chain, "also": also_in(urn, chain),
+        "path": row.path if row is not None else None, "updated": row.updated.isoformat() if row is not None and row.updated else None,
+        "source": corpus.source if corpus is not None else None, "commit": corpus.commit if corpus is not None else None,
+        "corpus_root": corpus.root if corpus is not None else None,
+    })
+
+
+STATS: "OrderedDict[tuple, dict]" = OrderedDict()
+TOP = 50
+SPLIT = 30
+
+
+def generation() -> str:
+    count, last = db.session.execute(select(func.count(Text.id), func.max(Text.updated))).first()
+    return f"{config.CHUNKS_INDEX}:{count}:{last}"
+
+
+def scope_filter(scope: str) -> List[dict]:
+    texts = scope_texts([scope]) if scope else None
+    return [] if texts is None else [{"terms": {"text_urn": sorted(texts)}}]
+
+
+def counted(scope: str) -> dict:
+    key = (scope, generation())
+    if key in STATS:
+        STATS.move_to_end(key)
+        return STATS[key]
+    forms, spelled, lemmas, named, lemma_forms = Counter(), {}, Counter(), {}, {}
+    tokens = chunks = tagged = 0
+    texts = set()
+    body = {"query": {"bool": {"filter": scope_filter(scope)}}, "_source": ["text_urn", "passages.text", "annotations.form", "annotations.lemma"]}
+    for hit in scroll(indexer.client(), body, page=200):
+        source = hit["_source"]
+        chunks += 1
+        texts.add(source.get("text_urn"))
+        for leaf in source.get("passages") or []:
+            for match in TOKEN.finditer(leaf.get("text") or ""):
+                word = match.group(0)
+                name = norm(word)
+                forms[name] += 1
+                spelled.setdefault(name, Counter())[word] += 1
+                tokens += 1
+        notes = [item for item in source.get("annotations") or [] if re.search(r"\w", item.get("form") or "")]
+        tagged += 1 if notes else 0
+        for item in notes:
+            lemma = item.get("lemma") or item["form"]
+            name = norm(lemma)
+            lemmas[name] += 1
+            named.setdefault(name, Counter())[lemma] += 1
+            lemma_forms.setdefault(name, Counter())[item["form"]] += 1
+    found = {"forms": forms, "spelled": spelled, "lemmas": lemmas, "named": named, "lemma_forms": lemma_forms,
+             "tokens": tokens, "chunks": chunks, "tagged": tagged, "texts": len(texts)}
+    STATS[key] = found
+    while len(STATS) > 24:
+        STATS.popitem(last=False)
+    return found
+
+
+def top(counter: Counter, names: Dict[str, Counter], size: int, forms: Optional[Dict[str, Counter]] = None) -> List[dict]:
+    out = []
+    for name, n in counter.most_common(size):
+        item = {"item": names[name].most_common(1)[0][0], "n": n}
+        if forms is not None:
+            item["forms"] = [{"item": form, "n": count} for form, count in forms.get(name, Counter()).most_common(6)]
+        out.append(item)
+    return out
+
+
+def split_of(scope: str, source: dict, parents: List[str]) -> tuple:
+    if scope.startswith("collection:") or not scope:
+        return source.get("text_urn"), source.get("text_title") or source.get("text_urn")
+    if parents:
+        return parents[0], parents[0]
+    chunk = source.get("chunk") or {}
+    return f"chunk:{chunk.get('index') or 0}", f"{chunk.get('start')}–{chunk.get('end')}"
+
+
+def spread(scope: str, mode: str, wanted: str) -> List[tuple]:
+    lemma = mode == "lemma"
+    test = term_test(wanted, lemma)
+    counts: "OrderedDict[str, list]" = OrderedDict()
+    single = scope.startswith("work:") or scope.startswith("edition:") or scope.startswith("text:")
+    if single:
+        body = {"query": {"bool": {"filter": scope_filter(scope)}},
+                "_source": ["text_urn", "passages.parent_refs", "chunk.index", "chunk.start", "chunk.end"]}
+        for hit in scroll(indexer.client(), body, page=200):
+            source = hit["_source"]
+            for leaf in source.get("passages") or []:
+                key, label = split_of(scope, source, leaf.get("parent_refs") or [])
+                counts.setdefault(key, [label, 0])
+    fields = ["text_urn", "text_title", "chunk.index", "chunk.start", "chunk.end"] + (
+        ["annotations", "passages.ref", "passages.parent_refs"] if lemma else ["passages.parent_refs", "passages.text"])
+    body = {"query": {"bool": {"must": [candidates([norm(wanted)], "lemma" if lemma else "form")], "filter": scope_filter(scope)}}, "_source": fields}
+    for hit in scroll(indexer.client(), body, page=200):
+        source = hit["_source"]
+        if lemma:
+            above = {leaf.get("ref"): leaf.get("parent_refs") or [] for leaf in source.get("passages") or []}
+            for item in source.get("annotations") or []:
+                if test({"l": norm(item.get("lemma") or ""), "n": norm(item.get("form") or "")}):
+                    key, label = split_of(scope, source, above.get(item.get("ref"), []))
+                    counts.setdefault(key, [label, 0])[1] += 1
+            continue
+        for leaf in source.get("passages") or []:
+            hits = sum(1 for match in TOKEN.finditer(leaf.get("text") or "") if test({"n": norm(match.group(0))}))
+            if hits:
+                key, label = split_of(scope, source, leaf.get("parent_refs") or [])
+                counts.setdefault(key, [label, 0])[1] += hits
+    rows = [(key, label, n) for key, (label, n) in counts.items()]
+    if len(rows) > SPLIT and not single:
+        rows.sort(key=lambda row: -row[2])
+        rest = sum(row[2] for row in rows[SPLIT - 1:])
+        rows = rows[:SPLIT - 1] + [("*", "…", rest)]
+    elif len(rows) > SPLIT * 2:
+        size = -(-len(rows) // SPLIT)
+        rows = [(group[0][0], f"{group[0][1]} – {group[-1][1]}", sum(row[2] for row in group))
+                for group in (rows[at:at + size] for at in range(0, len(rows), size))]
+    return rows
+
+
+@blueprint.get("/stats/")
+def stats_route():
+    scope = (request.args.get("scope") or "").strip()
+    mode = "lemma" if request.args.get("mode") == "lemma" else "token"
+    q = (request.args.get("q") or "").strip()
+    try:
+        found = counted(scope)
+        out = {
+            "scope": scope, "tokens": found["tokens"], "forms": len(found["forms"]), "lemmas": len(found["lemmas"]),
+            "chunks": found["chunks"], "texts": found["texts"], "lemmatised": round(found["tagged"] / found["chunks"], 3) if found["chunks"] else 0,
+            "lemmaTop": top(found["lemmas"], found["named"], TOP, found["lemma_forms"]),
+            "tokenTop": top(found["forms"], found["spelled"], TOP),
+        }
+        if q:
+            name = norm(q)
+            counter = found["lemmas"] if mode == "lemma" else found["forms"]
+            n = counter.get(name, 0)
+            look = {"found": n > 0, "tokens": found["tokens"], "mode": mode}
+            if n:
+                rank = 1 + sum(1 for value in counter.values() if value > n)
+                names = found["named"] if mode == "lemma" else found["spelled"]
+                forms = found["lemma_forms"].get(name, Counter()) if mode == "lemma" else Counter()
+                rows = spread(scope, mode, q)
+                look.update({
+                    "item": names[name].most_common(1)[0][0], "n": n, "rank": rank, "per10k": n / found["tokens"] * 10000,
+                    "forms": [{"item": form, "n": count} for form, count in forms.most_common(6)],
+                    "dist": [row[2] for row in rows], "sections": [{"key": row[0], "label": row[1], "short": row[1]} for row in rows],
+                })
+            out["lookup"] = look
+    except Exception as error:
+        return failed(error)
+    return jsonify(out)
+
+
+@blueprint.get("/stats/scopes/")
+def stats_scopes_route():
+    scope = (request.args.get("scope") or "").strip()
+    kind, _, identifier = scope.partition(":")
+    snap = hierarchy.snapshot()
+    key = snap.by_identifier.get(identifier)
+    if key is None:
+        return jsonify({"items": []})
+    node = snap.nodes[key]
+    items = [{"kind": "work" if node.resource else "collection", "id": node.identifier, "label": node.title, "depth": 0}]
+    for item in reversed(ancestors(identifier)[-3:]):
+        if item["label"] != node.title:
+            items.append({"kind": "collection", "id": item["id"], "label": item["label"], "depth": 0})
+    if not node.resource:
+        live = live_texts()
+        kids = []
+        for child in snap.children.get(key, []):
+            other = snap.nodes[child]
+            if other.resource and other.identifier not in live:
+                continue
+            below = hierarchy.descendants(other.identifier)
+            size = 1 if other.resource else len(below[1] & live) if below else 0
+            if size:
+                kids.append((-size, other.title, other))
+        for _, _, other in sorted(kids)[:8]:
+            items.append({"kind": "work" if other.resource else "collection", "id": other.identifier, "label": other.title, "depth": 1})
+    return jsonify({"items": items})
