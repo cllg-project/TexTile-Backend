@@ -361,7 +361,7 @@ def model_runs():
 @click.option("--lang", required=True, help="Language code of the texts, for example lat")
 @click.option("--base", required=True, type=click.Choice(sorted(taggers.BUILTIN)), help="Built in model whose tokenizer is used")
 @click.option("--tasks", multiple=True, help="Tasks of each file in order, for example lemma,pos, all of them if left out")
-@click.option("--path", "path", default="", help="Engines instead of files for grc_grecy and grc_soter, for example grc_proiel_sm")
+@click.option("--path", "path", default="", help="Engines instead of files, for example <papie:org/repo#variant@commit,lemma,pos>")
 @click.option("--note", default="", help="A word about the model")
 def model_add(name, files, lang, base, tasks, path, note):
     """Add or replace an uploaded model made of pie model files or of engines"""
