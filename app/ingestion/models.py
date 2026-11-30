@@ -28,6 +28,7 @@ class Corpus(db.Model):
     root = db.Column(db.String)
     lemmas = db.Column(db.Boolean, nullable=False, default=False)
     models = db.Column(JSON)
+    kept = db.Column(JSON)
     created = db.Column(db.DateTime, default=now)
     updated = db.Column(db.DateTime, default=now, onupdate=now)
 
@@ -61,6 +62,7 @@ class Text(db.Model):
     indexed = db.Column(db.String)
     lemmas = db.Column(db.String)
     tagged = db.Column(JSON)
+    models = db.Column(JSON)
     lang = db.Column(db.String)
     chunks = db.Column(JSON)
     updated = db.Column(db.DateTime, default=now, onupdate=now)
@@ -70,7 +72,7 @@ class Text(db.Model):
             "identifier": self.identifier, "path": self.path, "status": self.status,
             "messages": self.messages or [], "live": self.state is not None,
             "indexed": self.state is not None and self.indexed == self.derived and self.derived is not None,
-            "lang": self.lang, "chunks": len(self.chunks or []), "tagged": self.tagged or [],
+            "lang": self.lang, "chunks": len(self.chunks or []), "tagged": self.tagged or [], "models": self.models or {},
             "updated": self.updated.isoformat() if self.updated else None,
         }
 

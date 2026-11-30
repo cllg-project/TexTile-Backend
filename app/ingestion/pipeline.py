@@ -275,6 +275,7 @@ def derive(corpora: List[Corpus], workers: int, tracker: Tracker, report: dict, 
     tops = roots()
     jobs, keys, rows, counts = [], {}, {}, Counter()
     for corpus in corpora:
+        old = taggers.keys_for(corpus, legacy=True)
         for row in Text.query.filter(Text.corpus_id == corpus.id, Text.state.isnot(None)):
             collection = Collection.query.filter_by(identifier=row.identifier).first()
             if collection is None:
@@ -291,6 +292,8 @@ def derive(corpora: List[Corpus], workers: int, tracker: Tracker, report: dict, 
             if row.stopped == combine(key, limit) and not force:
                 counts["skipped"] += 1
                 continue
+            if row.models is None and row.lemmas and row.lemmas == taggers.stamp(row.derived, old):
+                row.models = {lang: model for lang, model in old.items() if lang == row.lang}
             rows[row.identifier], keys[row.identifier] = row, (key, meta)
             jobs.append({
                 "identifier": row.identifier, "filepath": row.stored, "docs": target, "lang": row.lang,
@@ -360,21 +363,27 @@ def push(corpus: Optional[Corpus], tracker: Tracker, report: dict) -> None:
         row.indexed = None
     db.session.commit()
     rows = [row for row in pending_rows(corpus) if row.indexed != row.derived]
-    keys = taggers.keys_by_corpus(corpora)
+    keys, old = taggers.keys_by_corpus(corpora), taggers.keys_by_corpus(corpora, legacy=True)
     tracker.step("index", len(rows))
     for number, row in enumerate(rows, 1):
-        missing, mine, seen = Counter(), keys[row.corpus_id], set()
+        missing, seen, used = Counter(), set(), {}
+        mine = taggers.text_keys(row, keys[row.corpus_id], old[row.corpus_id])
 
         def prepare(document: dict) -> dict:
             document = lemmas.attach(document, mine, seen)
-            if lemmas.model_for(document, mine) and not document.get("tokens"):
+            model = lemmas.model_for(document, mine)
+            if model:
+                used[document.get("lang") or ""] = model
+            if model and not document.get("tokens"):
                 missing["tokens"] += 1
             return document
 
         counts["documents"] += indexer.replace_text(es, name, row.identifier, docs_path(corpora[row.corpus_id], row.identifier), prepare)
         row.indexed = row.derived
-        row.lemmas = None if missing["tokens"] else taggers.stamp(row.derived, mine)
+        row.lemmas = None if missing["tokens"] else taggers.stamp(row.derived, used)
         row.tagged = None if missing["tokens"] else sorted(seen) or None
+        if not missing["tokens"]:
+            row.models = used
         counts["texts"] += 1
         if number % 20 == 0:
             db.session.commit()
@@ -392,8 +401,9 @@ def rebuild(tracker: Tracker, report: dict) -> None:
     db.session.commit()
     rows = pending_rows()
     tracker.step("index", len(rows))
-    keys = taggers.keys_by_corpus(corpora)
-    texts = [(row.identifier, docs_path(corpora[row.corpus_id], row.identifier), keys[row.corpus_id]) for row in rows]
+    keys, old = taggers.keys_by_corpus(corpora), taggers.keys_by_corpus(corpora, legacy=True)
+    texts = [(row.identifier, docs_path(corpora[row.corpus_id], row.identifier),
+              taggers.text_keys(row, keys[row.corpus_id], old[row.corpus_id])) for row in rows]
     result = indexer.rebuild(es, config.CHUNKS_INDEX, texts, lemmas.attach, lambda done: tracker.at(done))
     for row in rows:
         row.indexed = row.derived
@@ -419,30 +429,38 @@ def push_tokens(rows: List[Text], corpora: Dict[int, Corpus], tracker: Tracker) 
     for row in rows:
         mine, seen = keys[row.corpus_id], set()
         documents = [lemmas.attach(doc, mine, seen) for doc in read_documents(docs_path(corpora[row.corpus_id], row.identifier))]
+        used = {doc.get("lang") or "": model for doc in documents if (model := lemmas.model_for(doc, mine))}
         complete = all(doc.get("tokens") for doc in documents if lemmas.model_for(doc, mine))
         if row.indexed == row.derived:
             sent += indexer.update_tokens(es, name, documents)
             if complete:
-                row.lemmas = taggers.stamp(row.derived, mine)
+                row.lemmas = taggers.stamp(row.derived, used)
                 row.tagged = sorted(seen) or None
+                row.models = used
         tracker.tick()
     db.session.commit()
     es.indices.refresh(index=name)
     return sent
 
 
-def untagged(corpus: Optional[Corpus] = None, again: bool = False) -> List[Text]:
+def untagged(corpus: Optional[Corpus] = None, again: bool = False, outdated: bool = False) -> List[Text]:
     corpora = corpus_names()
-    keys = taggers.keys_by_corpus(corpora)
+    keys, old = taggers.keys_by_corpus(corpora), taggers.keys_by_corpus(corpora, legacy=True)
     wanted = {corpus.id} if corpus is not None else {key for key, item in corpora.items() if item.lemmas}
-    return [row for row in pending_rows(corpus) if row.corpus_id in wanted
-            and (again or row.lemmas != taggers.stamp(row.derived, keys[row.corpus_id]))]
+    found = []
+    for row in pending_rows(corpus):
+        if row.corpus_id not in wanted:
+            continue
+        have = taggers.text_keys(row, keys[row.corpus_id], old[row.corpus_id])
+        if again or row.lemmas != taggers.stamp(row.derived, have) or (outdated and taggers.behind(row, have, keys[row.corpus_id])):
+            found.append(row)
+    return found
 
 
 def lemmatise(corpus: Optional[Corpus], tracker: Tracker, report: dict, index: bool = True, tagging: bool = True,
-              again: bool = False) -> None:
+              again: bool = False, outdated: bool = False) -> None:
     corpora = corpus_names()
-    rows = untagged(corpus, again and tagging)
+    rows = untagged(corpus, again and tagging, outdated and tagging)
     tasks = lemma_tasks(rows, corpora, again) if tagging else {}
     tracker.step("lemmas", sum(len(items) for items in tasks.values()))
     tagged, errors = 0, []
@@ -454,6 +472,7 @@ def lemmatise(corpus: Optional[Corpus], tracker: Tracker, report: dict, index: b
     report["lemmas"] = {"tagged": tagged, "models": {model: len(items) for model, items in tasks.items()}}
     if index:
         report["lemmas"]["documents"] = push_tokens(rows, corpora, tracker)
+    report["lemmas"]["outdated"] = taggers.waiting(corpus)
     report["errors"] += [f"lemmas: {error}" for error in errors]
 
 
@@ -627,10 +646,10 @@ def try_model(model: str, text: str, callback: Optional[Callable[[str, int, int]
 
 
 def tag(name: Optional[str] = None, callback: Optional[Callable[[str, int, int], None]] = None, tagging: bool = True,
-        again: bool = False) -> dict:
+        again: bool = False, outdated: bool = False) -> dict:
     report: dict = {"corpus": name, "errors": [], "seconds": {}}
     started = time.time()
-    lemmatise(get_corpus(name) if name else None, Tracker(callback, report), report, tagging=tagging, again=again)
+    lemmatise(get_corpus(name) if name else None, Tracker(callback, report), report, tagging=tagging, again=again, outdated=outdated)
     report["seconds"]["lemmas"] = round(time.time() - started, 1)
     return report
 
@@ -690,7 +709,7 @@ def summary(corpus: Corpus) -> dict:
     live = Text.query.filter(Text.corpus_id == corpus.id, Text.state.isnot(None))
     chunked = live.filter(Text.derived.isnot(None))
     indexed = chunked.filter(Text.indexed == Text.derived).count()
-    keys = taggers.keys_for(corpus)
-    tagged = sum(1 for row in chunked if row.lemmas == taggers.stamp(row.derived, keys))
+    keys, old = taggers.keys_for(corpus), taggers.keys_for(corpus, legacy=True)
+    tagged = sum(1 for row in chunked if row.lemmas == taggers.stamp(row.derived, taggers.text_keys(row, keys, old)))
     return {**corpus.json(), "texts": dict(counts), "live": live.count(), "chunked": chunked.count(), "indexed": indexed,
-            "lemmatised": tagged, "check": last_check(corpus), "zip": uploaded(corpus)}
+            "lemmatised": tagged, "outdated_lemmas": taggers.waiting(corpus), "check": last_check(corpus), "zip": uploaded(corpus)}

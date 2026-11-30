@@ -117,7 +117,8 @@ def run_action(job: Job, callback) -> dict:
     if job.action == "lemmas" and options.get("try"):
         return pipeline.try_model(options["try"], options.get("text") or "", callback=callback)
     if job.action == "lemmas":
-        return pipeline.tag(job.corpus, callback=callback, tagging=not options.get("stored"), again=bool(options.get("again")))
+        return pipeline.tag(job.corpus, callback=callback, tagging=not options.get("stored"), again=bool(options.get("again")),
+                            outdated=bool(options.get("outdated")))
     if job.action == "refresh":
         return pipeline.refresh(options.get("nodes"), callback=callback, name=job.corpus)
     return pipeline.remove(job.corpus, callback=callback)

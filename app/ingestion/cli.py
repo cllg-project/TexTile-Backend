@@ -206,9 +206,10 @@ def index(name, rebuild, queue):
 @click.argument("name", required=False)
 @click.option("--export", "export_dir", default=None, help="Write the task files there instead of tagging")
 @click.option("--import", "import_glob", default=None, help="Read result files, a glob is fine")
-@click.option("--again", is_flag=True, help="Tag again the chunks already tagged, for a new version of the models")
+@click.option("--again", is_flag=True, help="Tag again every text with the chosen models, even the ones already tagged")
+@click.option("--outdated", is_flag=True, help="Also tag again the texts tagged with another model than the chosen one")
 @click.option("--queue", is_flag=True, help="Only queue the job for the worker")
-def lemma_command(name, export_dir, import_glob, again, queue):
+def lemma_command(name, export_dir, import_glob, again, outdated, queue):
     """Tag lemma and pos of the chunks"""
     with current_app.app_context():
         if export_dir:
@@ -216,7 +217,7 @@ def lemma_command(name, export_dir, import_glob, again, queue):
                 corpus = pipeline.get_corpus(name) if name else None
             except pipeline.IngestError as error:
                 fail(error)
-            rows = pipeline.untagged(corpus, again)
+            rows = pipeline.untagged(corpus, again, outdated)
             tasks = pipeline.lemma_tasks(rows, pipeline.corpus_names(), again)
             files = lemmas.write_tasks(export_dir, tasks)
             for key, spec in taggers.specs(tasks).items():
@@ -227,8 +228,9 @@ def lemma_command(name, export_dir, import_glob, again, queue):
         if import_glob:
             click.echo(f"{lemmas.import_results(import_glob)} results stored")
         options = {"stored": bool(import_glob)}
-        if again and not import_glob:
-            options["again"] = True
+        for key, value in (("again", again), ("outdated", outdated)):
+            if value and not import_glob:
+                options[key] = True
         launch(name, "lemmas", options, queue)
 
 
@@ -392,6 +394,43 @@ def model_default(lang, name):
         except taggers.ModelError as error:
             fail(error)
         click.echo(f"{lang} uses {found.get(lang.lower(), 'nothing')}")
+        tell_outdated()
+
+
+def tell_outdated(corpus=None) -> None:
+    for item in taggers.outdated(corpus):
+        if item["kept"]:
+            continue
+        click.echo(f"{item['corpus']}: {item['texts']} {item['lang']} texts tagged with another model than {item['chosen']['key']}, "
+                   f"nothing is tagged again until you run flask ingest lemmas {item['corpus']} --outdated")
+
+
+@model_group.command("outdated")
+@click.argument("name", required=False)
+def model_outdated(name):
+    """List the texts tagged with another model than the chosen one"""
+    with current_app.app_context():
+        try:
+            corpus = pipeline.get_corpus(name) if name else None
+        except pipeline.IngestError as error:
+            fail(error)
+        for item in taggers.outdated(corpus):
+            olds = ", ".join(f"{part['texts']} with {part['key'] or 'no model'}" for part in item["from"])
+            click.echo(f"{item['corpus']} {item['lang']}: {olds}, chosen {item['chosen']['key']}{' (kept)' if item['kept'] else ''}")
+
+
+@model_group.command("keep")
+@click.argument("name")
+@click.argument("langs", nargs=-1)
+def model_keep(name, langs):
+    """Keep the lemmas of a corpus as they are after a model change"""
+    with current_app.app_context():
+        try:
+            kept = taggers.keep(pipeline.get_corpus(name), langs or None)
+        except pipeline.IngestError as error:
+            fail(error)
+        for lang, key in sorted(kept.items()):
+            click.echo(f"{name} {lang}: texts tagged with other models are kept while {key} is chosen")
 
 
 @model_group.command("remove")

@@ -2,6 +2,7 @@ import hmac
 import os
 import tempfile
 from functools import wraps
+from typing import Optional
 
 from flask import Blueprint, Response, jsonify, request
 from werkzeug.utils import secure_filename
@@ -114,18 +115,40 @@ def upload_route(name):
     return jsonify({**info, "job": job.json() if job else None}), 202 if job else 200
 
 
+def lemma_options(data: dict) -> Optional[dict]:
+    return {key: True for key in ("again", "outdated") if data.get(key)} or None
+
+
 @blueprint.post("/corpora/<name>/lemmas")
 @admin
 def corpus_lemmas_route(name):
-    again = bool((request.get_json(silent=True) or {}).get("again"))
-    return jsonify(jobs.enqueue(pipeline.get_corpus(name).name, "lemmas", {"again": True} if again else None).json()), 202
+    options = lemma_options(request.get_json(silent=True) or {})
+    return jsonify(jobs.enqueue(pipeline.get_corpus(name).name, "lemmas", options).json()), 202
+
+
+@blueprint.put("/corpora/<name>/models")
+@admin
+def corpus_models_route(name):
+    corpus = pipeline.get_corpus(name)
+    taggers.use(corpus, request.get_json(silent=True) or {})
+    return jsonify({"corpus": pipeline.summary(corpus), "outdated": taggers.outdated(corpus)})
+
+
+@blueprint.post("/corpora/<name>/keep")
+@admin
+def keep_route(name):
+    corpus = pipeline.get_corpus(name)
+    langs = (request.get_json(silent=True) or {}).get("langs")
+    taggers.keep(corpus, langs if isinstance(langs, list) else None)
+    return jsonify({"corpus": pipeline.summary(corpus), "outdated": taggers.outdated(corpus)})
 
 
 @blueprint.get("/models")
 @admin
 def models_route():
     langs = sorted({row[0] for row in db.session.query(Text.lang).filter(Text.state.isnot(None), Text.lang.isnot(None)).distinct() if row[0]})
-    return jsonify({"models": taggers.catalogue(), "chosen": taggers.chosen(), "languages": langs, "bases": sorted(taggers.BUILTIN)})
+    return jsonify({"models": taggers.catalogue(), "chosen": taggers.chosen(), "languages": langs, "bases": sorted(taggers.BUILTIN),
+                    "outdated": taggers.outdated()})
 
 
 @blueprint.post("/models")
@@ -156,7 +179,7 @@ def taggers_route():
 @blueprint.put("/models/chosen")
 @admin
 def choose_models_route():
-    return jsonify({"chosen": taggers.set_defaults(request.get_json(silent=True) or {})})
+    return jsonify({"chosen": taggers.set_defaults(request.get_json(silent=True) or {}), "outdated": taggers.outdated()})
 
 
 @blueprint.post("/models/<name>/try")
@@ -196,7 +219,7 @@ def index_route():
 @admin
 def lemmas_route():
     data = request.get_json(silent=True) or {}
-    return jsonify(jobs.enqueue(data.get("corpus"), "lemmas", {"again": True} if data.get("again") else None).json()), 202
+    return jsonify(jobs.enqueue(data.get("corpus"), "lemmas", lemma_options(data)).json()), 202
 
 
 @blueprint.get("/jobs")

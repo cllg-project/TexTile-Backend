@@ -4,13 +4,14 @@ import os
 import re
 import shutil
 import tarfile
+from collections import Counter
 from typing import Dict, Iterable, List, Optional, Tuple
 
 from dapytains.app.database import db
 
 from . import config
 from .manifest import combine
-from .models import Corpus, LemmaDefault, LemmaModel, TaggerRun, now
+from .models import Corpus, LemmaDefault, LemmaModel, TaggerRun, Text, now
 
 LATIN = "biblissima-textes/papie-latin"
 FRENCH = "biblissima-textes/papie-french"
@@ -67,28 +68,52 @@ def models_for(corpus: Optional[Corpus]) -> Dict[str, str]:
     return {**chosen(), **((corpus.models or {}) if corpus is not None else {})}
 
 
-def key_of(name: Optional[str], uploaded: Optional[Dict[str, LemmaModel]] = None) -> Optional[str]:
+def key_of(name: Optional[str], uploaded: Optional[Dict[str, LemmaModel]] = None, legacy: bool = False) -> Optional[str]:
     if not name:
         return None
     if name in BUILTIN:
         repo = BUILTIN[name][2]
-        return f"{name}@{HUB[repo][:7]}" if repo else name
+        return f"{name}@{HUB[repo][:7]}" if repo and not legacy else name
     row = (uploaded or {}).get(name) if uploaded is not None else LemmaModel.query.filter_by(name=name).first()
     return f"custom-{row.name}-{row.sha[:8]}" if row is not None else None
 
 
-def keys_for(corpus: Optional[Corpus]) -> Dict[str, str]:
+def keys_for(corpus: Optional[Corpus], legacy: bool = False) -> Dict[str, str]:
     uploaded = {row.name: row for row in LemmaModel.query}
-    keys = {lang: key_of(name, uploaded) for lang, name in models_for(corpus).items()}
+    keys = {lang: key_of(name, uploaded, legacy) for lang, name in models_for(corpus).items()}
     return {lang: key for lang, key in keys.items() if key}
 
 
-def keys_by_corpus(corpora: Dict[int, Corpus]) -> Dict[int, Dict[str, str]]:
-    return {key: keys_for(corpus) for key, corpus in corpora.items()}
+def keys_by_corpus(corpora: Dict[int, Corpus], legacy: bool = False) -> Dict[int, Dict[str, str]]:
+    return {key: keys_for(corpus, legacy) for key, corpus in corpora.items()}
 
 
 def stamp(derived: Optional[str], keys: Dict[str, str]) -> Optional[str]:
     return combine(derived, json.dumps(keys, sort_keys=True)) if derived else None
+
+
+def text_keys(row: Text, current: Dict[str, str], old: Dict[str, str]) -> Dict[str, str]:
+    if row.models is not None:
+        return row.models
+    return old if row.lemmas else current
+
+
+def langs_of(row: Text) -> set:
+    return set(row.models or {}) | ({row.lang} if row.lang else set())
+
+
+def behind(row: Text, have: Dict[str, str], current: Dict[str, str]) -> List[str]:
+    return sorted(lang for lang in langs_of(row) if current.get(lang) and have.get(lang) != current[lang])
+
+
+def describe(key: Optional[str]) -> Optional[dict]:
+    if not key:
+        return None
+    if key.startswith("custom-"):
+        name, _, version = key[len("custom-"):].rpartition("-")
+    else:
+        name, _, version = key.partition("@")
+    return {"key": key, "model": name, "version": version, "current": key_of(name) == key}
 
 
 def specs(keys: Iterable[str]) -> Dict[str, dict]:
@@ -235,3 +260,53 @@ def runs(sigs: Optional[Iterable[str]] = None) -> List[dict]:
         return [row.json() for row in TaggerRun.query.order_by(TaggerRun.used.desc())]
     found = {row.sig: row for row in TaggerRun.query.filter(TaggerRun.sig.in_(list(sigs)))}
     return [found[sig].json() for sig in sigs if sig in found]
+
+
+def outdated(corpus: Optional[Corpus] = None) -> List[dict]:
+    corpora = [corpus] if corpus is not None else Corpus.query.order_by(Corpus.rank, Corpus.id).all()
+    found = []
+    for item in corpora:
+        current, old, kept = keys_for(item), keys_for(item, legacy=True), item.kept or {}
+        counts: Dict[str, Counter] = {}
+        rows = Text.query.filter(Text.corpus_id == item.id, Text.state.isnot(None), Text.derived.isnot(None), Text.lemmas.isnot(None))
+        for row in rows:
+            have = text_keys(row, current, old)
+            if row.lemmas != stamp(row.derived, have):
+                continue
+            for lang in behind(row, have, current):
+                counts.setdefault(lang, Counter())[have.get(lang)] += 1
+        for lang, by in sorted(counts.items()):
+            found.append({"corpus": item.name, "lang": lang, "texts": sum(by.values()), "chosen": describe(current[lang]),
+                          "from": [{**(describe(key) or {"key": None}), "texts": count} for key, count in by.most_common()],
+                          "kept": kept.get(lang) == current[lang]})
+    return found
+
+
+def waiting(corpus: Optional[Corpus] = None) -> int:
+    return sum(item["texts"] for item in outdated(corpus) if not item["kept"])
+
+
+def keep(corpus: Corpus, langs: Optional[Iterable[str]] = None) -> Dict[str, str]:
+    current = keys_for(corpus)
+    wanted = set(langs) if langs else {item["lang"] for item in outdated(corpus)}
+    kept = dict(corpus.kept or {})
+    kept.update({lang: current[lang] for lang in wanted if lang in current})
+    corpus.kept = kept
+    db.session.commit()
+    return kept
+
+
+def use(corpus: Corpus, choices: Dict[str, Optional[str]]) -> Dict[str, str]:
+    models = dict(corpus.models or {})
+    for lang, name in choices.items():
+        lang = str(lang).strip().lower()
+        if not LANG.match(lang):
+            raise ModelError(f"not a language code: {lang}")
+        models.pop(lang, None)
+        if name:
+            if not known(name):
+                raise ModelError(f"unknown model: {name}")
+            models[lang] = name
+    corpus.models = models
+    db.session.commit()
+    return models
