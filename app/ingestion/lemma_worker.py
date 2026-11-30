@@ -1,57 +1,61 @@
 import argparse
-import importlib
 import json
 import os
 import sys
 import unicodedata
+
+WANTED = ("lemma", "pos")
 
 
 def nfkc(value):
     return unicodedata.normalize("NFKC", value)
 
 
-LEAN = ("grc", "frm", "dum", "occ_cont", "osp")
+def ready(model):
+    from pie_extended.cli.utils import download, get_addons, get_model
+    from pie_extended.utils import get_path
+
+    module = get_model(model)
+    if getattr(module, "Backend", "pie") != "pie" or all(os.path.exists(get_path(model, item.name)) for item in module.DOWNLOADS):
+        return
+    for _ in download(model):
+        pass
+    get_addons(model)
 
 
-def lean(model):
-    from pie.utils import model_spec
-    from pie_extended.cli.utils import get_model
-
-    if model not in LEAN:
-        return None
-    kept = [(path, tasks) for path, tasks in model_spec(get_model(model).Models) if {task.lower() for task in tasks} & {"lemma", "pos"}]
-    return "".join(f"<{path},{','.join(tasks)}>" for path, tasks in kept) or None
-
-
-def builtin(model, device, batch_size):
-    from pie_extended.cli.utils import check, download, get_addons, get_tagger
-
-    if not check(model):
-        for _ in download(model):
-            pass
-        get_addons(model)
-    tagger = get_tagger(model, batch_size=batch_size, device=device, model_path=lean(model))
-    return tagger, importlib.import_module(f"pie_extended.models.{model}.imports").get_iterator_and_processor()
-
-
-def uploaded(spec, device, batch_size):
+def uploaded(spec):
     from pie.models import BaseModel
-    from pie_extended.tagger import ExtensibleTagger
 
-    tagger = ExtensibleTagger(device=device, batch_size=batch_size)
+    parts = []
     for item in spec["files"]:
         tasks = item.get("tasks") or list(BaseModel.load(item["path"]).label_encoder.tasks)
-        tagger.add_model(item["path"], *tasks)
-    return tagger, importlib.import_module(f"pie_extended.models.{spec['base']}.imports").get_iterator_and_processor()
+        parts.append(f"<{item['path']},{','.join(tasks)}>")
+    return "".join(parts)
 
 
 class Tagger:
-    def __init__(self, model, device="cpu", batch_size=16):
+    def __init__(self, model, device="cpu", batch_size=16, quantize=True):
+        import torch
+        from pie.utils import model_spec
+        from pie_extended.cli.utils import get_model, get_pipeline, get_tagger
+
+        path = None
         if model.endswith(".json"):
             with open(model, encoding="utf-8") as handle:
-                self.tagger, (self.iterator, self.processor) = uploaded(json.load(handle), device, batch_size)
+                spec = json.load(handle)
+            model, path = spec["base"], uploaded(spec)
         else:
-            self.tagger, (self.iterator, self.processor) = builtin(model, device, batch_size)
+            ready(model)
+        if device.startswith("cuda") and not torch.cuda.is_available():
+            print("no gpu found, tagging on the cpu", file=sys.stderr)
+            device = "cpu"
+        module = get_model(model)
+        given = list(model_spec(path or module.Models))
+        tasks = [task for task in WANTED if any(task == item.lower() for _, items in given for item in items)]
+        self.tagger = get_tagger(model, batch_size=batch_size, device=device, model_path=path, quantize=quantize,
+                                 cache=device == "cpu", tasks=tasks or None)
+        self.iterator, self.processor = get_pipeline(model, self.tagger, space_after=False)
+        self.device = device
 
     def tag(self, text):
         rows = self.tagger.tag_str(nfkc(text), iterator=self.iterator, processor=self.processor)
@@ -67,6 +71,8 @@ def main():
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--threads", type=int, default=0)
     parser.add_argument("--nice", type=int, default=0)
+    parser.add_argument("--batch", type=int, default=16)
+    parser.add_argument("--no-quantize", dest="quantize", action="store_false")
     args = parser.parse_args()
     if args.nice and hasattr(os, "nice"):
         os.nice(args.nice)
@@ -75,7 +81,7 @@ def main():
 
         torch.set_num_threads(args.threads)
     name = args.name or args.model
-    tagger = Tagger(args.model, device=args.device)
+    tagger = Tagger(args.model, device=args.device, batch_size=args.batch, quantize=args.quantize)
     done = 0
     with open(args.tasks, encoding="utf-8") as tasks, open(args.results, "a", encoding="utf-8") as results:
         for line in tasks:
@@ -90,7 +96,7 @@ def main():
             results.write(json.dumps({"key": task["key"], "model": name, "tokens": tokens}, ensure_ascii=False) + "\n")
             results.flush()
             done += 1
-    print(f"{done} texts tagged with {name}", file=sys.stderr)
+    print(f"{done} texts tagged with {name} on {tagger.device}", file=sys.stderr)
 
 
 if __name__ == "__main__":

@@ -152,7 +152,9 @@ def run(tasks: Dict[str, Dict[str, str]], progress: Optional[Callable[[int, int]
                 with open(target, "w", encoding="utf-8") as out:
                     json.dump(specs[model], out)
             command = [python, WORKER, target, name, results, "--name", model, "--device", config.lemma_device(),
-                       "--nice", str(config.lemma_nice())] + (["--threads", str(config.lemma_threads())] if config.lemma_threads() else [])
+                       "--nice", str(config.lemma_nice()), "--batch", str(config.lemma_batch())]
+            command += ["--threads", str(config.lemma_threads())] if config.lemma_threads() else []
+            command += [] if config.lemma_quantize() else ["--no-quantize"]
             with open(results + ".log", "w+", encoding="utf-8") as log:
                 try:
                     process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=log, text=True)

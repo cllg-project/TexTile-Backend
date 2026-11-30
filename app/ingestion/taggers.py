@@ -22,6 +22,11 @@ BUILTIN = {
     "dum": ("dum", "Middle Dutch"),
     "occ_cont": ("oci", "Contemporary Occitan"),
     "osp": ("osp", "Old Castilian"),
+    "grc_grecy": ("grc", "Ancient Greek, GreCy"),
+    "grc_soter": ("grc", "Ancient Greek, Soter and GreCy"),
+    "hy_hye": ("hye", "Eastern Armenian"),
+    "hy_hyw": ("hyw", "Western Armenian"),
+    "hy_xcl": ("xcl", "Classical Armenian"),
 }
 NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{1,40}$")
 LANG = re.compile(r"^[a-z]{2,8}$")

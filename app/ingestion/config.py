@@ -92,6 +92,14 @@ def lemma_nice() -> int:
     return max(0, min(19, int(os.getenv("LEMMA_NICE", "10") or 0)))
 
 
+def lemma_batch() -> int:
+    return max(1, int(os.getenv("LEMMA_BATCH", "16") or 16))
+
+
+def lemma_quantize() -> bool:
+    return os.getenv("LEMMA_QUANTIZE", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
 def guess_lang(identifier: str) -> str:
     parts = (identifier or "").split(":")
     found = re.search(r"-([a-z]{3})\d*$", parts[-1])
