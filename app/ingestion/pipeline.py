@@ -401,11 +401,11 @@ def rebuild(tracker: Tracker, report: dict) -> None:
     report["index"] = result
 
 
-def lemma_tasks(rows: Iterable[Text], corpora: Dict[int, Corpus]) -> Dict[str, Dict[str, str]]:
+def lemma_tasks(rows: Iterable[Text], corpora: Dict[int, Corpus], again: bool = False) -> Dict[str, Dict[str, str]]:
     tasks: Dict[str, Dict[str, str]] = {}
     keys = taggers.keys_by_corpus(corpora)
     for row in rows:
-        found = lemmas.pending(read_documents(docs_path(corpora[row.corpus_id], row.identifier)), keys[row.corpus_id])
+        found = lemmas.pending(read_documents(docs_path(corpora[row.corpus_id], row.identifier)), keys[row.corpus_id], again)
         for model, items in found.items():
             tasks.setdefault(model, {}).update(items)
     return tasks
@@ -431,17 +431,19 @@ def push_tokens(rows: List[Text], corpora: Dict[int, Corpus], tracker: Tracker) 
     return sent
 
 
-def untagged(corpus: Optional[Corpus] = None) -> List[Text]:
+def untagged(corpus: Optional[Corpus] = None, again: bool = False) -> List[Text]:
     corpora = corpus_names()
     keys = taggers.keys_by_corpus(corpora)
     wanted = {corpus.id} if corpus is not None else {key for key, item in corpora.items() if item.lemmas}
-    return [row for row in pending_rows(corpus) if row.corpus_id in wanted and row.lemmas != taggers.stamp(row.derived, keys[row.corpus_id])]
+    return [row for row in pending_rows(corpus) if row.corpus_id in wanted
+            and (again or row.lemmas != taggers.stamp(row.derived, keys[row.corpus_id]))]
 
 
-def lemmatise(corpus: Optional[Corpus], tracker: Tracker, report: dict, index: bool = True, tagging: bool = True) -> None:
+def lemmatise(corpus: Optional[Corpus], tracker: Tracker, report: dict, index: bool = True, tagging: bool = True,
+              again: bool = False) -> None:
     corpora = corpus_names()
-    rows = untagged(corpus)
-    tasks = lemma_tasks(rows, corpora) if tagging else {}
+    rows = untagged(corpus, again and tagging)
+    tasks = lemma_tasks(rows, corpora, again) if tagging else {}
     tracker.step("lemmas", sum(len(items) for items in tasks.values()))
     tagged, errors = 0, []
     if tasks:
@@ -624,10 +626,11 @@ def try_model(model: str, text: str, callback: Optional[Callable[[str, int, int]
     return report
 
 
-def tag(name: Optional[str] = None, callback: Optional[Callable[[str, int, int], None]] = None, tagging: bool = True) -> dict:
+def tag(name: Optional[str] = None, callback: Optional[Callable[[str, int, int], None]] = None, tagging: bool = True,
+        again: bool = False) -> dict:
     report: dict = {"corpus": name, "errors": [], "seconds": {}}
     started = time.time()
-    lemmatise(get_corpus(name) if name else None, Tracker(callback, report), report, tagging=tagging)
+    lemmatise(get_corpus(name) if name else None, Tracker(callback, report), report, tagging=tagging, again=again)
     report["seconds"]["lemmas"] = round(time.time() - started, 1)
     return report
 

@@ -117,7 +117,8 @@ def upload_route(name):
 @blueprint.post("/corpora/<name>/lemmas")
 @admin
 def corpus_lemmas_route(name):
-    return jsonify(jobs.enqueue(pipeline.get_corpus(name).name, "lemmas").json()), 202
+    again = bool((request.get_json(silent=True) or {}).get("again"))
+    return jsonify(jobs.enqueue(pipeline.get_corpus(name).name, "lemmas", {"again": True} if again else None).json()), 202
 
 
 @blueprint.get("/models")
@@ -195,7 +196,7 @@ def index_route():
 @admin
 def lemmas_route():
     data = request.get_json(silent=True) or {}
-    return jsonify(jobs.enqueue(data.get("corpus"), "lemmas").json()), 202
+    return jsonify(jobs.enqueue(data.get("corpus"), "lemmas", {"again": True} if data.get("again") else None).json()), 202
 
 
 @blueprint.get("/jobs")

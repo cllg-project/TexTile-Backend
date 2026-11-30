@@ -95,11 +95,11 @@ def attach(document: dict, keys: Optional[Dict[str, str]] = None, seen: Optional
     return document
 
 
-def pending(documents: Iterable[dict], keys: Optional[Dict[str, str]] = None) -> Dict[str, Dict[str, str]]:
+def pending(documents: Iterable[dict], keys: Optional[Dict[str, str]] = None, again: bool = False) -> Dict[str, Dict[str, str]]:
     tasks: Dict[str, Dict[str, str]] = {}
     for document in documents:
         model, text = model_for(document, keys), document.get("text") or ""
-        if model and text.strip() and cached(model, text) is None:
+        if model and text.strip() and (again or cached(model, text) is None):
             tasks.setdefault(model, {})[key(model, text)] = text
     return tasks
 

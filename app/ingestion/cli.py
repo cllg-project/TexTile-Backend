@@ -206,8 +206,9 @@ def index(name, rebuild, queue):
 @click.argument("name", required=False)
 @click.option("--export", "export_dir", default=None, help="Write the task files there instead of tagging")
 @click.option("--import", "import_glob", default=None, help="Read result files, a glob is fine")
+@click.option("--again", is_flag=True, help="Tag again the chunks already tagged, for a new version of the models")
 @click.option("--queue", is_flag=True, help="Only queue the job for the worker")
-def lemma_command(name, export_dir, import_glob, queue):
+def lemma_command(name, export_dir, import_glob, again, queue):
     """Tag lemma and pos of the chunks"""
     with current_app.app_context():
         if export_dir:
@@ -215,14 +216,17 @@ def lemma_command(name, export_dir, import_glob, queue):
                 corpus = pipeline.get_corpus(name) if name else None
             except pipeline.IngestError as error:
                 fail(error)
-            rows = pipeline.untagged(corpus)
-            tasks = pipeline.lemma_tasks(rows, pipeline.corpus_names())
+            rows = pipeline.untagged(corpus, again)
+            tasks = pipeline.lemma_tasks(rows, pipeline.corpus_names(), again)
             files = lemmas.write_tasks(export_dir, tasks)
             click.echo(f"{sum(len(items) for items in tasks.values())} chunks to tag in {len(files)} files")
             return
         if import_glob:
             click.echo(f"{lemmas.import_results(import_glob)} results stored")
-        launch(name, "lemmas", {"stored": bool(import_glob)}, queue)
+        options = {"stored": bool(import_glob)}
+        if again and not import_glob:
+            options["again"] = True
+        launch(name, "lemmas", options, queue)
 
 
 @ingest_group.command("remove")
