@@ -146,6 +146,12 @@ def remove_model_route(name):
     return jsonify({"ok": True})
 
 
+@blueprint.get("/taggers")
+@admin
+def taggers_route():
+    return jsonify({"taggers": taggers.runs()})
+
+
 @blueprint.put("/models/chosen")
 @admin
 def choose_models_route():

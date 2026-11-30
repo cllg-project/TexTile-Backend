@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import time
 import unicodedata
-from typing import Callable, Dict, Iterable, List, Optional
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 from . import config
 
@@ -58,26 +58,35 @@ def cache_path(model: str, name: str) -> str:
     return config.path("lemmas", model, name[:2], f"{name}.json")
 
 
-def cached(model: str, text: str) -> Optional[list]:
+def entry(model: str, text: str) -> Tuple[Optional[list], Optional[str]]:
     try:
         with open(cache_path(model, key(model, text)), encoding="utf-8") as handle:
-            return json.load(handle)
+            found = json.load(handle)
     except (OSError, ValueError):
-        return None
+        return None, None
+    if isinstance(found, dict):
+        return found.get("tokens"), found.get("by")
+    return found, None
 
 
-def store(model: str, name: str, tokens: list) -> None:
+def cached(model: str, text: str) -> Optional[list]:
+    return entry(model, text)[0]
+
+
+def store(model: str, name: str, tokens: list, by: Optional[str] = None) -> None:
     target = cache_path(model, name)
     os.makedirs(os.path.dirname(target), exist_ok=True)
     handle, temporary = tempfile.mkstemp(dir=os.path.dirname(target), suffix=".tmp")
     with os.fdopen(handle, "w", encoding="utf-8") as out:
-        json.dump(tokens, out, ensure_ascii=False)
+        json.dump({"tokens": tokens, "by": by} if by else tokens, out, ensure_ascii=False)
     os.replace(temporary, target)
 
 
-def attach(document: dict, keys: Optional[Dict[str, str]] = None) -> dict:
+def attach(document: dict, keys: Optional[Dict[str, str]] = None, seen: Optional[set] = None) -> dict:
     model = model_for(document, keys)
-    tokens = cached(model, document.get("text") or "") if model else None
+    tokens, by = entry(model, document.get("text") or "") if model else (None, None)
+    if tokens and by and seen is not None:
+        seen.add(by)
     if tokens:
         leaves = [(leaf["ref"], leaf["text"]) for leaf in document.get("passages") or []]
         tokens = with_refs(tokens, document["text"], leaves)
@@ -112,19 +121,24 @@ def write_tasks(folder: str, tasks: Dict[str, Dict[str, str]], shard: int = 200)
 def count_lines(path: str) -> int:
     try:
         with open(path, encoding="utf-8") as handle:
-            return sum(1 for line in handle if line.endswith("\n"))
+            return sum(1 for line in handle if line.startswith('{"key"') and line.endswith("\n"))
     except OSError:
         return 0
 
 
 def read_results(path: str) -> int:
+    from .taggers import remember
+
     count = 0
     with open(path, encoding="utf-8") as handle:
         for line in handle:
             if not line.strip():
                 continue
             row = json.loads(line)
-            store(row["model"], row["key"], row["tokens"])
+            if "about" in row:
+                remember(row["by"], row["model"], row["about"])
+                continue
+            store(row["model"], row["key"], row["tokens"], row.get("by"))
             count += 1
     return count
 

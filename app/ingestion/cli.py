@@ -333,6 +333,20 @@ def model_list():
             click.echo(f"  {lang} uses {name}")
 
 
+@model_group.command("runs")
+def model_runs():
+    """List the setups that tagged texts, with versions"""
+    with current_app.app_context():
+        db.create_all()
+        for item in taggers.runs():
+            packages = ", ".join(f"{key} {value}" for key, value in item.get("packages", {}).items())
+            engines = ", ".join(engine["name"] + (f" {engine['version']}" if engine.get("version") else "") for engine in item.get("engines", []))
+            click.echo(f"{item['id']} {item['model']} on {item['device']} batch {item['batch']}"
+                       f"{' quantized' if item.get('quantize') else ''}, last {item['last']}")
+            click.echo(f"  {engines}")
+            click.echo(f"  {packages}")
+
+
 @model_group.command("add")
 @click.argument("name")
 @click.argument("files", nargs=-1, type=click.Path(exists=True, dir_okay=False))

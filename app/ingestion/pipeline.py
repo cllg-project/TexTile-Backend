@@ -305,7 +305,7 @@ def derive(corpora: List[Corpus], workers: int, tracker: Tracker, report: dict, 
         if result["status"] == "ok":
             row.derived, row.meta = keys[row.identifier]
             row.chunks, row.lang = result["chunks"], result["lang"] or row.lang
-            row.indexed = row.lemmas = row.stopped = None
+            row.indexed = row.lemmas = row.stopped = row.tagged = None
             counts["texts"] += 1
             counts["chunks"] += len(result["chunks"])
             counts["words"] += result["words"]
@@ -363,10 +363,10 @@ def push(corpus: Optional[Corpus], tracker: Tracker, report: dict) -> None:
     keys = taggers.keys_by_corpus(corpora)
     tracker.step("index", len(rows))
     for number, row in enumerate(rows, 1):
-        missing, mine = Counter(), keys[row.corpus_id]
+        missing, mine, seen = Counter(), keys[row.corpus_id], set()
 
         def prepare(document: dict) -> dict:
-            document = lemmas.attach(document, mine)
+            document = lemmas.attach(document, mine, seen)
             if lemmas.model_for(document, mine) and not document.get("tokens"):
                 missing["tokens"] += 1
             return document
@@ -374,6 +374,7 @@ def push(corpus: Optional[Corpus], tracker: Tracker, report: dict) -> None:
         counts["documents"] += indexer.replace_text(es, name, row.identifier, docs_path(corpora[row.corpus_id], row.identifier), prepare)
         row.indexed = row.derived
         row.lemmas = None if missing["tokens"] else taggers.stamp(row.derived, mine)
+        row.tagged = None if missing["tokens"] else sorted(seen) or None
         counts["texts"] += 1
         if number % 20 == 0:
             db.session.commit()
@@ -416,13 +417,14 @@ def push_tokens(rows: List[Text], corpora: Dict[int, Corpus], tracker: Tracker) 
     sent, keys = 0, taggers.keys_by_corpus(corpora)
     tracker.step("tokens", len(rows))
     for row in rows:
-        mine = keys[row.corpus_id]
-        documents = [lemmas.attach(doc, mine) for doc in read_documents(docs_path(corpora[row.corpus_id], row.identifier))]
+        mine, seen = keys[row.corpus_id], set()
+        documents = [lemmas.attach(doc, mine, seen) for doc in read_documents(docs_path(corpora[row.corpus_id], row.identifier))]
         complete = all(doc.get("tokens") for doc in documents if lemmas.model_for(doc, mine))
         if row.indexed == row.derived:
             sent += indexer.update_tokens(es, name, documents)
             if complete:
                 row.lemmas = taggers.stamp(row.derived, mine)
+                row.tagged = sorted(seen) or None
         tracker.tick()
     db.session.commit()
     es.indices.refresh(index=name)

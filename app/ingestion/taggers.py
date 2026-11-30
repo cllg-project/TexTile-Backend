@@ -10,7 +10,7 @@ from dapytains.app.database import db
 
 from . import config
 from .manifest import combine
-from .models import Corpus, LemmaDefault, LemmaModel
+from .models import Corpus, LemmaDefault, LemmaModel, TaggerRun, now
 
 BUILTIN = {
     "grc": ("grc", "Ancient Greek"),
@@ -202,3 +202,19 @@ def clean_models(value) -> Dict[str, str]:
             raise ModelError(f"unknown model: {name}")
         out[lang] = name
     return out
+
+
+def remember(sig: str, model: str, about: dict) -> None:
+    row = db.session.get(TaggerRun, sig)
+    if row is None:
+        row = TaggerRun(sig=sig, model=model, about=about)
+        db.session.add(row)
+    row.used = now()
+    db.session.commit()
+
+
+def runs(sigs: Optional[Iterable[str]] = None) -> List[dict]:
+    if sigs is None:
+        return [row.json() for row in TaggerRun.query.order_by(TaggerRun.used.desc())]
+    found = {row.sig: row for row in TaggerRun.query.filter(TaggerRun.sig.in_(list(sigs)))}
+    return [found[sig].json() for sig in sigs if sig in found]

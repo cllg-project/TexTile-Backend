@@ -9,7 +9,7 @@ from sqlalchemy import func, select
 
 from ..search_routes import hierarchy
 from ..search_routes.text import fold
-from . import config, indexer
+from . import config, indexer, taggers
 from .models import Corpus, NodeSource, Text
 
 blueprint = Blueprint("texts", __name__, url_prefix="/texts")
@@ -480,6 +480,7 @@ def read_route():
         "path": row.path if row is not None else None, "updated": row.updated.isoformat() if row is not None and row.updated else None,
         "source": corpus.source if corpus is not None else None, "commit": corpus.commit if corpus is not None else None,
         "corpus_root": corpus.root if corpus is not None else None,
+        "lemmas": taggers.runs(row.tagged) if row is not None and row.tagged else [],
     })
 
 

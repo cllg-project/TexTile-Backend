@@ -60,6 +60,7 @@ class Text(db.Model):
     meta = db.Column(db.String)
     indexed = db.Column(db.String)
     lemmas = db.Column(db.String)
+    tagged = db.Column(JSON)
     lang = db.Column(db.String)
     chunks = db.Column(JSON)
     updated = db.Column(db.DateTime, default=now, onupdate=now)
@@ -69,7 +70,7 @@ class Text(db.Model):
             "identifier": self.identifier, "path": self.path, "status": self.status,
             "messages": self.messages or [], "live": self.state is not None,
             "indexed": self.state is not None and self.indexed == self.derived and self.derived is not None,
-            "lang": self.lang, "chunks": len(self.chunks or []),
+            "lang": self.lang, "chunks": len(self.chunks or []), "tagged": self.tagged or [],
             "updated": self.updated.isoformat() if self.updated else None,
         }
 
@@ -138,6 +139,20 @@ class LemmaModel(db.Model):
             "files": [{"file": item["file"], "tasks": item.get("tasks") or []} for item in self.files or []],
             "path": self.path or "", "version": self.sha[:8], "created": self.created.isoformat() if self.created else None,
         }
+
+
+class TaggerRun(db.Model):
+    __tablename__ = "ingest_tagger"
+
+    sig = db.Column(db.String, primary_key=True)
+    model = db.Column(db.String, nullable=False, index=True)
+    about = db.Column(JSON, nullable=False)
+    created = db.Column(db.DateTime, default=now)
+    used = db.Column(db.DateTime, default=now)
+
+    def json(self) -> dict:
+        return {"id": self.sig, **(self.about or {}), "first": self.created.isoformat() if self.created else None,
+                "last": self.used.isoformat() if self.used else None}
 
 
 class LemmaDefault(db.Model):
