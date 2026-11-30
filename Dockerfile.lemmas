@@ -15,16 +15,14 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 ARG TORCH_VERSION=2.14.1
 ARG TORCH_BUILD=cu126
-ARG PIE_EXTENDED_VERSION=1.0.2
+ARG PIE_EXTENDED_VERSION=2.0.1
 ARG GRECY_PIPELINES="grc_perseus_sm grc_proiel_sm grc_perseus_trf"
-ENV HF_HOME=/opt/hf
 RUN python -m venv /opt/pie \
     && /opt/pie/bin/pip install --no-cache-dir --extra-index-url "https://download.pytorch.org/whl/${TORCH_BUILD}" \
        "torch==${TORCH_VERSION}+${TORCH_BUILD}" "pie-extended[grecy,soter]==${PIE_EXTENDED_VERSION}" \
     && for name in ${GRECY_PIPELINES}; do \
-         /opt/pie/bin/python -c "import sys; from pie_extended.models.grc_grecy.imports import addons; sys.exit(0 if addons(sys.argv[1]) else 1)" "$name" || exit 1; \
+         /opt/pie/bin/python -c "import sys; from pie_extended.processes.greek import grecy_addons; sys.exit(0 if grecy_addons(name=sys.argv[1]) else 1)" "$name" || exit 1; \
        done \
-    && /opt/pie/bin/python -c "from huggingface_hub import snapshot_download; snapshot_download('Zual/soter-mini', allow_patterns=['*.json', '*.safetensors', 'tables/*'])" \
     && /opt/pie/bin/pip check \
     && rm -rf /root/.cache/pip
 

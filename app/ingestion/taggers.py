@@ -12,21 +12,30 @@ from . import config
 from .manifest import combine
 from .models import Corpus, LemmaDefault, LemmaModel, TaggerRun, now
 
+LATIN = "biblissima-textes/papie-latin"
+FRENCH = "biblissima-textes/papie-french"
+GREEK = "biblissima-textes/papie-greek"
+LEGACY = "biblissima-textes/papie-legacy"
+HUB = {
+    LATIN: "c7c40de8c3bea5dac046a0cbf7b211515b976511",
+    FRENCH: "8904f32d8a69f451a9137f1a278f98197b1e9603",
+    GREEK: "1d6b4bb539a779644164607b1b2496602eae1f84",
+    LEGACY: "b9bbd3836a9ef49cb1d587ec026926969f5526ed",
+}
 BUILTIN = {
-    "grc": ("grc", "Ancient Greek"),
-    "lasla": ("lat", "Latin, LASLA"),
-    "fro": ("fro", "Old French"),
-    "frm": ("frm", "Middle French"),
-    "freem": ("fr", "Early modern French"),
-    "fr": ("fr", "Classical and modern French"),
-    "dum": ("dum", "Middle Dutch"),
-    "occ_cont": ("oci", "Contemporary Occitan"),
-    "osp": ("osp", "Old Castilian"),
-    "grc_grecy": ("grc", "Ancient Greek, GreCy"),
-    "grc_soter": ("grc", "Ancient Greek, Soter and GreCy"),
-    "hy_hye": ("hye", "Eastern Armenian"),
-    "hy_hyw": ("hyw", "Western Armenian"),
-    "hy_xcl": ("xcl", "Classical Armenian"),
+    "grc": ("grc", "Ancient Greek", GREEK),
+    "lasla": ("lat", "Latin, LASLA", LATIN),
+    "fro": ("fro", "Old French", FRENCH),
+    "frm": ("frm", "Middle French", FRENCH),
+    "freem": ("fr", "Early modern French", LEGACY),
+    "dum": ("dum", "Middle Dutch, lemma only", LEGACY),
+    "occ_cont": ("oci", "Contemporary Occitan", LEGACY),
+    "osp": ("osp", "Old Castilian", LEGACY),
+    "grc_grecy": ("grc", "Ancient Greek, GreCy", None),
+    "grc_soter": ("grc", "Ancient Greek, Soter and GreCy", None),
+    "hy_hye": ("hye", "Eastern Armenian", LEGACY),
+    "hy_hyw": ("hyw", "Western Armenian", LEGACY),
+    "hy_xcl": ("xcl", "Classical Armenian", LEGACY),
 }
 ENGINES = {"grc_grecy", "grc_soter"}
 NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{1,40}$")
@@ -41,7 +50,8 @@ class ModelError(Exception):
 
 
 def catalogue() -> List[dict]:
-    found = [{"name": name, "lang": lang, "kind": "builtin", "label": label} for name, (lang, label) in BUILTIN.items()]
+    found = [{"name": name, "lang": lang, "kind": "builtin", "label": label, "version": HUB[repo][:7] if repo else ""}
+             for name, (lang, label, repo) in BUILTIN.items()]
     return found + [row.json() for row in LemmaModel.query.order_by(LemmaModel.name)]
 
 
@@ -59,7 +69,8 @@ def key_of(name: Optional[str], uploaded: Optional[Dict[str, LemmaModel]] = None
     if not name:
         return None
     if name in BUILTIN:
-        return name
+        repo = BUILTIN[name][2]
+        return f"{name}@{HUB[repo][:7]}" if repo else name
     row = (uploaded or {}).get(name) if uploaded is not None else LemmaModel.query.filter_by(name=name).first()
     return f"custom-{row.name}-{row.sha[:8]}" if row is not None else None
 
@@ -79,7 +90,12 @@ def stamp(derived: Optional[str], keys: Dict[str, str]) -> Optional[str]:
 
 
 def specs(keys: Iterable[str]) -> Dict[str, dict]:
+    keys = set(keys)
     out = {}
+    for name, (_, _, repo) in BUILTIN.items():
+        key = key_of(name)
+        if repo and key in keys:
+            out[key] = {"base": name, "revisions": {repo: HUB[repo]}}
     for row in LemmaModel.query:
         key = f"custom-{row.name}-{row.sha[:8]}"
         if key in keys:

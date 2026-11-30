@@ -520,7 +520,7 @@ def test_tokens_keep_the_ref_of_their_leaf():
 
 
 def test_lemmas_are_tagged_once_and_sent_to_the_index(ingest, monkeypatch):
-    from app.ingestion import lemmas, pipeline
+    from app.ingestion import lemmas, pipeline, taggers
 
     calls = []
 
@@ -536,7 +536,7 @@ def test_lemmas_are_tagged_once_and_sent_to_the_index(ingest, monkeypatch):
     report = run("a", with_lemmas=True)
     assert report["next"] == [{"corpus": "a", "action": "lemmas", "options": {}}] and calls == []
     report = pipeline.tag("a")
-    assert report["lemmas"]["tagged"] == 2 and calls == [{"grc": 2}]
+    assert report["lemmas"]["tagged"] == 2 and calls == [{taggers.key_of("grc"): 2}]
     doc = docs_of(ingest, f"{AUTHOR}.w1.a-grc1")[0]
     assert doc["annotations"][0]["ref"] == "1.1" and "|" in doc["tokens"]
 
@@ -550,18 +550,19 @@ def test_lemmas_are_tagged_once_and_sent_to_the_index(ingest, monkeypatch):
 def test_results_tagged_elsewhere_can_be_brought_back(ingest, monkeypatch):
     import json
 
-    from app.ingestion import jobs, lemmas, pipeline
+    from app.ingestion import jobs, lemmas, pipeline, taggers
 
     monkeypatch.delenv("LEMMA_PYTHON", raising=False)
     add(ingest, "a", make_corpus(ingest.tmp / "a", works=("w1",)))
     run("a")
     rows = pipeline.pending_rows()
     (name,) = lemmas.write_tasks(str(ingest.tmp / "tasks"), pipeline.lemma_tasks(rows, pipeline.corpus_names()))
-    assert os.path.basename(name) == "grc_0000.jsonl"
+    key = taggers.key_of("grc")
+    assert os.path.basename(name) == f"{key}_0000.jsonl"
     with open(name, encoding="utf-8") as tasks, open(name + ".out", "w", encoding="utf-8") as out:
         for line in tasks:
             task = json.loads(line)
-            out.write(json.dumps({"key": task["key"], "model": "grc", "tokens": [[w, w, "x"] for w in task["text"].split()]}) + "\n")
+            out.write(json.dumps({"key": task["key"], "model": key, "tokens": [[w, w, "x"] for w in task["text"].split()]}) + "\n")
     assert lemmas.import_results(str(ingest.tmp / "tasks" / "*.out")) == 1
     job = jobs.execute(jobs.enqueue("a", "lemmas", {"stored": True}))
     assert job.status == "done" and job.report["lemmas"]["documents"] == 1

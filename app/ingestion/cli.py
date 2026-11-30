@@ -219,6 +219,9 @@ def lemma_command(name, export_dir, import_glob, again, queue):
             rows = pipeline.untagged(corpus, again)
             tasks = pipeline.lemma_tasks(rows, pipeline.corpus_names(), again)
             files = lemmas.write_tasks(export_dir, tasks)
+            for key, spec in taggers.specs(tasks).items():
+                with open(os.path.join(export_dir, f"{key}.json"), "w", encoding="utf-8") as out:
+                    json.dump(spec, out)
             click.echo(f"{sum(len(items) for items in tasks.values())} chunks to tag in {len(files)} files")
             return
         if import_glob:
@@ -332,7 +335,7 @@ def model_list():
     """List the models and the one used for each language"""
     with current_app.app_context():
         for item in taggers.catalogue():
-            click.echo(f"{item['name']} [{item['kind']}, {item['lang']}] {item.get('label') or item.get('base')}")
+            click.echo(f"{item['name']} [{item['kind']}, {item['lang']}] {item.get('label') or item.get('base')} {item.get('version') or ''}".rstrip())
         for lang, name in sorted(taggers.chosen().items()):
             click.echo(f"  {lang} uses {name}")
 
@@ -344,7 +347,8 @@ def model_runs():
         db.create_all()
         for item in taggers.runs():
             packages = ", ".join(f"{key} {value}" for key, value in item.get("packages", {}).items())
-            engines = ", ".join(engine["name"] + (f" {engine['version']}" if engine.get("version") else "") for engine in item.get("engines", []))
+            engines = ", ".join(" ".join([engine["name"], engine.get("version") or (engine.get("revision") or engine.get("sha256") or "")[:8]]).strip()
+                                for engine in item.get("engines", []))
             click.echo(f"{item['id']} {item['model']} on {item['device']} batch {item['batch']}"
                        f"{' quantized' if item.get('quantize') else ''}, last {item['last']}")
             click.echo(f"  {engines}")
