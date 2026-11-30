@@ -28,8 +28,12 @@ BUILTIN = {
     "hy_hyw": ("hyw", "Western Armenian"),
     "hy_xcl": ("xcl", "Classical Armenian"),
 }
+ENGINES = {"grc_grecy", "grc_soter"}
 NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{1,40}$")
 LANG = re.compile(r"^[a-z]{2,8}$")
+PIPELINE = r"[a-z]{2,4}_[a-z0-9_]{2,40}"
+ENGINE = rf"(?:soter:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:#[a-z]+)?|{PIPELINE})"
+PATH = re.compile(rf"^(?:{PIPELINE}|(?:<{ENGINE}(?:,(?:lemma|pos|tag|morph))+>)+)$")
 
 
 class ModelError(Exception):
@@ -80,8 +84,8 @@ def specs(keys: Iterable[str]) -> Dict[str, dict]:
         key = f"custom-{row.name}-{row.sha[:8]}"
         if key in keys:
             folder = config.path("models", row.name, row.sha[:8])
-            out[key] = {"base": row.base, "files": [{"path": os.path.join(folder, item["file"]), "tasks": item.get("tasks") or []}
-                                                     for item in row.files]}
+            out[key] = {"base": row.base, "path": row.path or "",
+                        "files": [{"path": os.path.join(folder, item["file"]), "tasks": item.get("tasks") or []} for item in row.files]}
     return out
 
 
@@ -90,14 +94,34 @@ def clean_tasks(value) -> List[str]:
     return [item.strip() for item in items if item and item.strip()]
 
 
-def save(name: str, lang: str, base: str, files: List[Tuple[str, object, List[str]]], note: str = "") -> LemmaModel:
-    name, lang = (name or "").strip().lower(), (lang or "").strip().lower()
+def save_engines(name: str, lang: str, base: str, path: str, note: str) -> LemmaModel:
+    if base not in ENGINES:
+        raise ModelError(f"engines go with {' or '.join(sorted(ENGINES))}, the other bases take pie model files")
+    if not PATH.match(path):
+        raise ModelError("engines look like grc_proiel_sm or <soter:Zual/soter-mini,lemma><grc_proiel_sm,pos>")
+    row = LemmaModel.query.filter_by(name=name).first() or LemmaModel(name=name)
+    row.lang, row.base, row.files, row.path, row.note = lang, base, [], path, (note or "").strip() or None
+    row.sha = hashlib.sha256(f"{base}\n{path}".encode("utf-8")).hexdigest()
+    db.session.add(row)
+    db.session.commit()
+    shutil.rmtree(config.path("models", name), ignore_errors=True)
+    return row
+
+
+def save(name: str, lang: str, base: str, files: List[Tuple[str, object, List[str]]], note: str = "", path: str = "") -> LemmaModel:
+    name, lang, path = (name or "").strip().lower(), (lang or "").strip().lower(), (path or "").strip()
     if not NAME.match(name) or name in BUILTIN:
         raise ModelError("the name takes 2 to 41 small letters, digits, - and _, and not the name of a built in model")
     if not LANG.match(lang):
         raise ModelError("the language is a code like lat, grc or fro")
     if base not in BUILTIN:
         raise ModelError(f"the base must be one of {', '.join(BUILTIN)}")
+    if path and files:
+        raise ModelError("send model files or engines, not both")
+    if path:
+        return save_engines(name, lang, base, path, note)
+    if base in ENGINES:
+        raise ModelError(f"{base} runs spacy pipelines, give its engines instead of files")
     if not files:
         raise ModelError("send at least one model file")
     staging = config.path("models", name, "upload")
@@ -127,7 +151,7 @@ def save(name: str, lang: str, base: str, files: List[Tuple[str, object, List[st
     old = row.sha[:8] if row.sha else None
     shutil.rmtree(final, ignore_errors=True)
     os.replace(staging, final)
-    row.lang, row.base, row.files, row.sha, row.note = lang, base, kept, sha, (note or "").strip() or None
+    row.lang, row.base, row.files, row.sha, row.note, row.path = lang, base, kept, sha, (note or "").strip() or None, None
     db.session.add(row)
     db.session.commit()
     if old and old != sha[:8]:

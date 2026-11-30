@@ -335,20 +335,21 @@ def model_list():
 
 @model_group.command("add")
 @click.argument("name")
-@click.argument("files", nargs=-1, required=True, type=click.Path(exists=True, dir_okay=False))
+@click.argument("files", nargs=-1, type=click.Path(exists=True, dir_okay=False))
 @click.option("--lang", required=True, help="Language code of the texts, for example lat")
 @click.option("--base", required=True, type=click.Choice(sorted(taggers.BUILTIN)), help="Built in model whose tokenizer is used")
 @click.option("--tasks", multiple=True, help="Tasks of each file in order, for example lemma,pos, all of them if left out")
+@click.option("--path", "path", default="", help="Engines instead of files for grc_grecy and grc_soter, for example grc_proiel_sm")
 @click.option("--note", default="", help="A word about the model")
-def model_add(name, files, lang, base, tasks, note):
-    """Add or replace an uploaded model made of pie model files"""
+def model_add(name, files, lang, base, tasks, path, note):
+    """Add or replace an uploaded model made of pie model files or of engines"""
     with current_app.app_context():
         db.create_all()
         handles = [open(path, "rb") for path in files]
         try:
             items = [(path, handle, taggers.clean_tasks(tasks[number]) if number < len(tasks) else [])
                      for number, (path, handle) in enumerate(zip(files, handles))]
-            row = taggers.save(name, lang, base, items, note)
+            row = taggers.save(name, lang, base, items, note, path)
         except taggers.ModelError as error:
             fail(error)
         finally:

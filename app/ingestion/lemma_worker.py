@@ -24,6 +24,8 @@ def ready(model):
 
 
 def uploaded(spec):
+    if spec.get("path"):
+        return spec["path"]
     from pie.models import BaseModel
 
     parts = []
@@ -50,6 +52,8 @@ class Tagger:
             print("no gpu found, tagging on the cpu", file=sys.stderr)
             device = "cpu"
         module = get_model(model)
+        if path and "<" not in path:
+            path = "<{},{}>".format(path, ",".join(task for _, tasks in model_spec(module.Models) for task in tasks))
         given = list(model_spec(path or module.Models))
         tasks = [task for task in WANTED if any(task == item.lower() for _, items in given for item in items)]
         self.tagger = get_tagger(model, batch_size=batch_size, device=device, model_path=path, quantize=quantize,

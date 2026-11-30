@@ -127,6 +127,7 @@ class LemmaModel(db.Model):
     lang = db.Column(db.String, nullable=False)
     base = db.Column(db.String, nullable=False)
     files = db.Column(JSON, nullable=False)
+    path = db.Column(db.String)
     sha = db.Column(db.String, nullable=False)
     note = db.Column(db.Text)
     created = db.Column(db.DateTime, default=now)
@@ -135,7 +136,7 @@ class LemmaModel(db.Model):
         return {
             "name": self.name, "lang": self.lang, "base": self.base, "kind": "upload", "note": self.note or "",
             "files": [{"file": item["file"], "tasks": item.get("tasks") or []} for item in self.files or []],
-            "version": self.sha[:8], "created": self.created.isoformat() if self.created else None,
+            "path": self.path or "", "version": self.sha[:8], "created": self.created.isoformat() if self.created else None,
         }
 
 

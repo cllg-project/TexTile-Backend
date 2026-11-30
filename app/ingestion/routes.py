@@ -134,7 +134,8 @@ def save_model_route():
     tasks = request.form.getlist("tasks")
     files = [(item.filename, item.stream, taggers.clean_tasks(tasks[number]) if number < len(tasks) else [])
              for number, item in enumerate(uploads)]
-    row = taggers.save(request.form.get("name"), request.form.get("lang"), request.form.get("base"), files, request.form.get("note") or "")
+    row = taggers.save(request.form.get("name"), request.form.get("lang"), request.form.get("base"), files, request.form.get("note") or "",
+                       request.form.get("path") or "")
     return jsonify(row.json())
 
 
