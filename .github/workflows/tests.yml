@@ -98,8 +98,10 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           provenance: false
-          cache-from: type=gha,scope=lemmas
-          cache-to: type=gha,mode=max,scope=lemmas
+          cache-from: |
+            type=registry,ref=ghcr.io/${{ github.repository_owner }}/textile-lemmas:ingestion
+            type=registry,ref=ghcr.io/${{ github.repository_owner }}/textile-lemmas:main
+          cache-to: type=inline
 
   elasticsearch:
     name: Elasticsearch image builds
