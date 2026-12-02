@@ -3,12 +3,13 @@ import re
 import threading
 import unicodedata
 from collections import Counter, OrderedDict
-from typing import Dict, Iterator, List, Optional
+from typing import Dict, Iterable, Iterator, List, NamedTuple, Optional, Set
 
 from dapytains.app.database import Collection, db
 from flask import Blueprint, jsonify, request
 from sqlalchemy import func, select
 
+from ..cache import ttl_cache
 from ..search_routes import hierarchy
 from ..search_routes.text import fold
 from . import config, indexer, taggers
@@ -371,38 +372,149 @@ def path_of(snap, parents: Dict[int, List[int]], key: int) -> List[str]:
         out.append(snap.nodes[current].title)
 
 
+TYPES = {"author": "author", "auteur": "author", "person": "author", "personne": "author", "textgroup": "author",
+         "work": "work", "oeuvre": "work", "opus": "work", "group": "group", "group of works": "group", "groupe": "group",
+         "groupe d'oeuvres": "group", "work group": "group", "workgroup": "group", "collection": "collection", "corpus": "corpus"}
+ORDER = {"corpus": 0, "collection": 1, "group": 2, "author": 3, "work": 4, "text": 5}
+
+
+class Shape(NamedTuple):
+    kinds: Dict[int, str]
+    below: Dict[int, Set[str]]
+    langs: Dict[int, Counter]
+    words: Dict[int, str]
+    titles: Dict[int, str]
+    text_langs: Dict[str, str]
+
+
+def loose(value: str) -> str:
+    return fold(value).replace("j", "i").replace("v", "u")
+
+
+def declared_type(value) -> Optional[str]:
+    items = value if isinstance(value, list) else [value]
+    for item in items:
+        text = item.get("value") if isinstance(item, dict) else item
+        text = fold(str(text or "")).replace("\u2019", "'").replace("\u0153", "oe").strip().rstrip("/").rsplit("/", 1)[-1].rsplit("#", 1)[-1]
+        if text in TYPES:
+            return TYPES[text]
+    return None
+
+
+def declared_types() -> Dict[int, str]:
+    found = {}
+    for key, data in db.session.query(Collection.id, Collection.dublin_core).filter(Collection.resource.is_(False)):
+        kind = declared_type((data or {}).get("type")) if data else None
+        if kind:
+            found[key] = kind
+    return found
+
+
+@ttl_cache(hierarchy.HIERARCHY_CACHE_SECONDS)
+def shape() -> Shape:
+    snap = hierarchy.snapshot()
+    parents = parents_of(snap)
+    text_langs = dict(db.session.execute(select(Text.identifier, Text.lang).where(Text.state.isnot(None))).all())
+    root = snap.by_identifier.get(config.ROOT_ID)
+    declared = declared_types()
+    kinds: Dict[int, str] = {}
+    below: Dict[int, Set[str]] = {}
+
+    def walk(key: int, seen: frozenset) -> Set[str]:
+        if key in below:
+            return below[key]
+        node = snap.nodes[key]
+        if node.resource:
+            below[key] = {node.identifier} if node.identifier in text_langs else set()
+            kinds[key] = "text"
+            return below[key]
+        found: Set[str] = set()
+        kids = [child for child in snap.children.get(key, []) if child in snap.nodes and child not in seen]
+        for child in kids:
+            found |= walk(child, seen | {key})
+        below[key] = found
+        kinds[key] = declared.get(key) or kind_of(node, kids, [kinds.get(child) for child in kids], root in parents.get(key, []))
+        return found
+
+    for key in snap.nodes:
+        walk(key, frozenset())
+    langs = {key: Counter(text_langs.get(item) or "" for item in found) for key, found in below.items() if not snap.nodes[key].resource}
+    titles, words = {}, {}
+    for key, node in snap.nodes.items():
+        titles[key] = node.title
+        above = [snap.nodes[item].title for item in parents.get(key, []) if item != root]
+        words[key] = loose(" ".join([node.title, node.description or "", node.identifier, *above]))
+    return Shape(kinds, below, langs, words, titles, text_langs)
+
+
+def kind_of(node, kids: List[int], kinds: List[Optional[str]], top: bool) -> str:
+    if top:
+        return "corpus"
+    match = re.match(r"^urn:cts:[^:]+:([^:]+)$", node.identifier)
+    if match:
+        return "author" if match.group(1).count(".") == 0 else "work"
+    if kids and all(kind == "text" for kind in kinds):
+        return "work"
+    if kids and all(kind == "work" for kind in kinds):
+        return "author"
+    return "collection"
+
+
 def scope_item(snap, parents: Dict[int, List[int]], key: int, live: set) -> dict:
     node = snap.nodes[key]
+    found = shape()
     item = {"type": "edition" if node.resource else "collection", "id": node.identifier, "label": node.title,
-            "path": path_of(snap, parents, key)[-2:]}
+            "kind": found.kinds.get(key, "collection"), "path": path_of(snap, parents, key)[-2:]}
     if not node.resource:
-        below = hierarchy.descendants(node.identifier)
-        item["count"] = len(below[1] & live) if below else 0
+        item["count"] = len(found.below.get(key, ()))
     return item
+
+
+def hit(word: str, text: str) -> bool:
+    return word in text or len(word) > 5 and word[:-2] in text
+
+
+def matches(found: Shape, key: int, words: List[str]) -> int:
+    text = found.words.get(key, "")
+    return sum(1 for word in words if hit(word, text))
+
+
+def ranked(q: str, keys: Iterable, found: Shape) -> List[int]:
+    words = [word for word in loose(q).split() if word]
+    if not words:
+        return sorted(keys, key=lambda key: (ORDER.get(found.kinds.get(key), 9), fold(found.titles.get(key, ""))))
+    keys = list(keys)
+    hits = [key for key in keys if matches(found, key, words) == len(words)]
+    if not hits and len(words) > 1:
+        long = [word for word in words if len(word) > 3]
+        hits = [key for key in keys if long and matches(found, key, long)]
+    first = words[0]
+
+    def rank(key):
+        title = loose(found.titles.get(key, ""))
+        return (0 if title.startswith(first) else 1 if first in title else 2, -matches(found, key, words),
+                ORDER.get(found.kinds.get(key), 9), -len(found.below.get(key, ())), title)
+    return sorted(hits, key=rank)
 
 
 @blueprint.get("/scopes/")
 def scopes_route():
-    q = fold(request.args.get("q") or "").strip()
+    q = request.args.get("q") or ""
     types = [item for item in (request.args.get("types") or "collection,edition").split(",") if item]
     limit = min(30, max(1, request.args.get("limit", 8, type=int)))
-    snap, mine, live = hierarchy.snapshot(), ingested(), live_texts()
-    found: Dict[str, list] = {"collection": [], "edition": []}
+    snap, mine, found = hierarchy.snapshot(), ingested(), shape()
+    keys: Dict[str, list] = {"collection": [], "edition": []}
     for key, node in snap.nodes.items():
         kind = "edition" if node.resource else "collection"
         if kind not in types or node.identifier == config.ROOT_ID:
             continue
-        if node.resource and node.identifier not in live or not node.resource and key not in mine:
+        if node.resource and node.identifier not in found.text_langs or not node.resource and (key not in mine or not found.below.get(key)):
             continue
-        title = fold(node.title)
-        if q and q not in node.search_text and q not in fold(node.identifier):
-            continue
-        rank = 0 if title.startswith(q) else 1 if q in title else 2
-        found[kind].append((rank, title, key))
+        keys[kind].append(key)
     items, parents = [], parents_of(snap)
     for kind in ("collection", "edition"):
-        for _, _, key in sorted(found[kind])[:limit]:
-            items.append(scope_item(snap, parents, key, live))
+        for key in ranked(q, keys[kind], found)[:limit]:
+            items.append(scope_item(snap, parents, key, found.text_langs))
     return jsonify({"items": items})
 
 
@@ -413,6 +525,68 @@ def scope_route(kind, identifier):
     if key is None or (kind == "edition") != snap.nodes[key].resource:
         return jsonify({"message": "unknown scope"}), 404
     return jsonify(scope_item(snap, parents_of(snap), key, live_texts()))
+
+
+def dublin(collection: Optional[Collection]) -> List[dict]:
+    out = []
+    for term, items in ((collection.dublin_core or {}) if collection is not None else {}).items():
+        shown = []
+        for item in items if isinstance(items, list) else [items]:
+            text = item.get("value") if isinstance(item, dict) else item
+            if text and str(text).strip():
+                shown.append({"value": " ".join(str(text).split()), "lang": item.get("lang") if isinstance(item, dict) else None})
+        if shown:
+            out.append({"term": term, "values": shown})
+    return out
+
+
+@blueprint.get("/browse/")
+def browse_route():
+    identifier = (request.args.get("id") or "").strip() or config.ROOT_ID
+    snap, found = hierarchy.snapshot(), shape()
+    key = snap.by_identifier.get(identifier)
+    if key is None or snap.nodes[key].resource:
+        return jsonify({"message": "unknown collection"}), 404
+    node = snap.nodes[key]
+    children = []
+    for child in snap.children.get(key, []):
+        other = snap.nodes.get(child)
+        if other is None or not found.below.get(child):
+            continue
+        item = {"id": other.identifier, "label": other.title, "kind": found.kinds.get(child, "collection")}
+        if other.resource:
+            item["lang"] = found.text_langs.get(other.identifier) or ""
+        else:
+            item["count"] = len(found.below[child])
+            if item["count"] == 1:
+                item["text"] = next(iter(found.below[child]))
+        children.append(item)
+    children.sort(key=lambda item: (ORDER.get(item["kind"], 9), fold(item["label"])))
+    path = [] if identifier == config.ROOT_ID else ancestors(identifier)
+    for item in path:
+        item["kind"] = found.kinds.get(snap.by_identifier.get(item["id"]), "collection")
+    row = Collection.query.filter_by(identifier=identifier).first()
+    langs = [{"id": lang, "texts": count} for lang, count in found.langs.get(key, Counter()).most_common() if lang]
+    return jsonify({
+        "id": node.identifier, "label": node.title, "kind": "root" if identifier == config.ROOT_ID else found.kinds.get(key, "collection"),
+        "description": node.description or "", "count": len(found.below.get(key, ())), "langs": langs,
+        "meta": dublin(row), "path": path, "children": children[:5000], "more": len(children) > 5000,
+    })
+
+
+@blueprint.get("/authors/")
+def authors_route():
+    lang = (request.args.get("lang") or "").strip()
+    snap, found = hierarchy.snapshot(), shape()
+    items = []
+    for key, kind in found.kinds.items():
+        if kind not in ("author", "group"):
+            continue
+        count = found.langs.get(key, Counter()).get(lang, 0) if lang else len(found.below.get(key, ()))
+        if count:
+            items.append({"id": snap.nodes[key].identifier, "label": snap.nodes[key].title, "kind": kind, "count": count})
+    items.sort(key=lambda item: fold(item["label"]))
+    return jsonify({"lang": lang, "authors": items})
 
 
 def units_of(identifier: str) -> List[str]:
