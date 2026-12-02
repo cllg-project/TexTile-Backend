@@ -32,6 +32,15 @@ def norm(value: str) -> str:
     return value.lower().replace("ς", "σ")
 
 
+def latin(lang: Optional[str]) -> bool:
+    return (lang or "").split("-")[0].lower() in ("la", "lat")
+
+
+def lemma_key(value: str, lat: bool) -> str:
+    value = norm(value)
+    return value.replace("j", "i").replace("v", "u") if lat else value
+
+
 def tokens(text: str, ref: str) -> List[dict]:
     return [{"t": match.group(0), "n": norm(match.group(0)), "u": ref} for match in TOKEN.finditer(text or "")]
 
@@ -39,7 +48,15 @@ def tokens(text: str, ref: str) -> List[dict]:
 def term_test(term: str, lemma: bool = False):
     wanted = norm(term)
     if lemma:
-        return lambda token: token.get("l") == wanted
+        folded = lemma_key(term, True)
+        loose = not folded[-1:].isdigit()
+
+        def test(token):
+            found = token.get("l") or ""
+            if not token.get("lat"):
+                return found == wanted
+            return found == folded or (loose and found.rstrip("0123456789") == folded)
+        return test
     if wanted.endswith("*") and len(wanted) > 1:
         start = wanted[:-1]
         return lambda token: token["n"].startswith(start)
@@ -176,8 +193,16 @@ def search_route():
     return jsonify(out)
 
 
+def spelled(key: str) -> str:
+    out = key.replace("u", "[uv]").replace("i", "[ij]")
+    return out if key[-1:].isdigit() else out + "[0-9]*"
+
+
 def candidates(terms: List[str], mode: str) -> dict:
     if mode == "lemma":
+        keys = [lemma_key(term, True) for term in terms]
+        if all(re.fullmatch(r"[a-z]+[0-9]*", key) for key in keys):
+            return {"bool": {"must": [{"regexp": {"tokens": {"value": "l_" + spelled(key)}}} for key in keys]}}
         return {"match_phrase": {"tokens": " ".join(f"L_{term}" for term in terms)}}
     must = []
     for term in terms:
@@ -191,10 +216,11 @@ def candidates(terms: List[str], mode: str) -> dict:
 
 def chunk_stream(source: dict, lemma: bool) -> List[dict]:
     if lemma:
-        out = []
+        out, lat = [], latin(source.get("lang"))
         for item in source.get("annotations") or []:
             if re.search(r"\w", item.get("form") or ""):
-                out.append({"t": item["form"], "n": norm(item["form"]), "l": norm(item.get("lemma") or ""), "u": item.get("ref") or ""})
+                out.append({"t": item["form"], "n": norm(item["form"]), "l": lemma_key(item.get("lemma") or "", lat), "lat": lat,
+                            "u": item.get("ref") or ""})
         return out
     out = []
     for leaf in source.get("passages") or []:
@@ -508,7 +534,7 @@ def counted(scope: str) -> dict:
     forms, spelled, lemmas, named, lemma_forms = Counter(), {}, Counter(), {}, {}
     tokens = chunks = tagged = 0
     texts = set()
-    body = {"query": {"bool": {"filter": scope_filter(scope)}}, "_source": ["text_urn", "passages.text", "annotations.form", "annotations.lemma"]}
+    body = {"query": {"bool": {"filter": scope_filter(scope)}}, "_source": ["text_urn", "lang", "passages.text", "annotations.form", "annotations.lemma"]}
     for hit in scroll(indexer.client(), body, page=200):
         source = hit["_source"]
         chunks += 1
@@ -522,9 +548,10 @@ def counted(scope: str) -> dict:
                 tokens += 1
         notes = [item for item in source.get("annotations") or [] if re.search(r"\w", item.get("form") or "")]
         tagged += 1 if notes else 0
+        lat = latin(source.get("lang"))
         for item in notes:
             lemma = item.get("lemma") or item["form"]
-            name = norm(lemma)
+            name = lemma_key(lemma, lat)
             lemmas[name] += 1
             named.setdefault(name, Counter())[lemma] += 1
             lemma_forms.setdefault(name, Counter())[item["form"]] += 1
@@ -555,6 +582,15 @@ def split_of(scope: str, source: dict, parents: List[str]) -> tuple:
     return f"chunk:{chunk.get('index') or 0}", f"{chunk.get('start')}–{chunk.get('end')}"
 
 
+def lemma_names(counter: Counter, q: str) -> List[str]:
+    if norm(q) in counter:
+        return [norm(q)]
+    folded = lemma_key(q, True)
+    if folded[-1:].isdigit():
+        return [folded] if folded in counter else []
+    return sorted((name for name in counter if name.rstrip("0123456789") == folded), key=lambda name: -counter[name])
+
+
 def spread(scope: str, mode: str, wanted: str) -> List[tuple]:
     lemma = mode == "lemma"
     test = term_test(wanted, lemma)
@@ -568,15 +604,16 @@ def spread(scope: str, mode: str, wanted: str) -> List[tuple]:
             for leaf in source.get("passages") or []:
                 key, label = split_of(scope, source, leaf.get("parent_refs") or [])
                 counts.setdefault(key, [label, 0])
-    fields = ["text_urn", "text_title", "chunk.index", "chunk.start", "chunk.end"] + (
+    fields = ["text_urn", "text_title", "lang", "chunk.index", "chunk.start", "chunk.end"] + (
         ["annotations", "passages.ref", "passages.parent_refs"] if lemma else ["passages.parent_refs", "passages.text"])
     body = {"query": {"bool": {"must": [candidates([norm(wanted)], "lemma" if lemma else "form")], "filter": scope_filter(scope)}}, "_source": fields}
     for hit in scroll(indexer.client(), body, page=200):
         source = hit["_source"]
         if lemma:
+            lat = latin(source.get("lang"))
             above = {leaf.get("ref"): leaf.get("parent_refs") or [] for leaf in source.get("passages") or []}
             for item in source.get("annotations") or []:
-                if test({"l": norm(item.get("lemma") or ""), "n": norm(item.get("form") or "")}):
+                if test({"l": lemma_key(item.get("lemma") or "", lat), "lat": lat, "n": norm(item.get("form") or "")}):
                     key, label = split_of(scope, source, above.get(item.get("ref"), []))
                     counts.setdefault(key, [label, 0])[1] += 1
             continue
@@ -611,14 +648,15 @@ def stats_route():
             "tokenTop": top(found["forms"], found["spelled"], TOP),
         }
         if q:
-            name = norm(q)
             counter = found["lemmas"] if mode == "lemma" else found["forms"]
-            n = counter.get(name, 0)
+            keys = lemma_names(counter, q) if mode == "lemma" else [norm(q)] if norm(q) in counter else []
+            name = keys[0] if keys else norm(q)
+            n = sum(counter[key] for key in keys)
             look = {"found": n > 0, "tokens": found["tokens"], "mode": mode}
             if n:
                 rank = 1 + sum(1 for value in counter.values() if value > n)
                 names = found["named"] if mode == "lemma" else found["spelled"]
-                forms = found["lemma_forms"].get(name, Counter()) if mode == "lemma" else Counter()
+                forms = sum((found["lemma_forms"].get(key, Counter()) for key in keys), Counter()) if mode == "lemma" else Counter()
                 rows = spread(scope, mode, q)
                 look.update({
                     "item": names[name].most_common(1)[0][0], "n": n, "rank": rank, "per10k": n / found["tokens"] * 10000,
