@@ -944,3 +944,20 @@ def stats_scopes_route():
         for _, _, other in sorted(kids)[:8]:
             items.append({"kind": "work" if other.resource else "collection", "id": other.identifier, "label": other.title, "depth": 1})
     return jsonify({"items": items})
+
+
+@blueprint.get("/lemmatisation/")
+def lemmatisation_route():
+    counts, langs = Counter(), {}
+    for tagged, lang in db.session.execute(select(Text.tagged, Text.lang).where(Text.state.isnot(None), Text.tagged.isnot(None))):
+        for sig in tagged or []:
+            counts[sig] += 1
+            langs.setdefault(sig, Counter())[lang or ""] += 1
+    keep = ("model", "base", "backend", "title", "lang", "authors", "link", "engines", "packages", "outputs", "quantize", "first", "last")
+    runs = [{"id": item["id"], **{key: item[key] for key in keep if key in item}, "texts": counts[item["id"]],
+             "langs": [lang for lang, _ in langs[item["id"]].most_common() if lang]} for item in taggers.runs(list(counts))]
+    runs.sort(key=lambda item: (item.get("lang") or "", -item["texts"]))
+    known = {item["name"]: item for item in taggers.catalogue()}
+    chosen = {lang: {"model": name, "label": (known.get(name) or {}).get("label") or name, "version": (known.get(name) or {}).get("version") or ""}
+              for lang, name in sorted(taggers.chosen().items())}
+    return jsonify({"runs": runs, "chosen": chosen})
