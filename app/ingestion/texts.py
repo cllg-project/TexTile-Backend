@@ -1,4 +1,6 @@
+import os
 import re
+import threading
 import unicodedata
 from collections import Counter, OrderedDict
 from typing import Dict, Iterator, List, Optional
@@ -243,47 +245,90 @@ def scroll(es, body: dict, page: int = 100) -> Iterator[dict]:
             return
 
 
+CONCORDANCES: "OrderedDict[tuple, dict]" = OrderedDict()
+CONCORDANCE_LOCK = threading.Lock()
+KEPT_HITS = int(os.getenv("CONCORDANCE_KEPT_HITS", "20000"))
+MAX_HITS = int(os.getenv("CONCORDANCE_MAX_HITS", "5000"))
+
+
+def concordance_state(key: tuple) -> dict:
+    with CONCORDANCE_LOCK:
+        state = CONCORDANCES.get(key)
+        if state is None:
+            state = {"hits": [], "after": None, "done": False, "capped": False, "chunks": None, "texts": set(), "lock": threading.Lock()}
+            CONCORDANCES[key] = state
+        CONCORDANCES.move_to_end(key)
+        while len(CONCORDANCES) > 1 and sum(len(item["hits"]) for item in CONCORDANCES.values()) > KEPT_HITS:
+            CONCORDANCES.popitem(last=False)
+        return state
+
+
+def advance(es, state: dict, body: dict, tests: list, lemma: bool, width: int) -> None:
+    query = {**body, "size": 100, "sort": [{"text_urn": "asc"}, {"chunk.index": "asc"}, {"id": "asc"}],
+             "track_total_hits": state["chunks"] is None}
+    if state["after"]:
+        query["search_after"] = state["after"]
+    found = es.search(index=config.CHUNKS_INDEX, body=query)["hits"]
+    if state["chunks"] is None:
+        state["chunks"] = found["total"]["value"]
+    hits = found["hits"]
+    strip = lambda items: [{"t": item["t"], "u": item["u"]} for item in items]
+    for hit in hits:
+        source = hit["_source"]
+        stream = chunk_stream(source, lemma)
+        info = describe(source)
+        for at in range(0, len(stream) - len(tests) + 1):
+            if not all(test(stream[at + step]) for step, test in enumerate(tests)):
+                continue
+            end = at + len(tests)
+            state["texts"].add(info["text"])
+            state["hits"].append({
+                "text": info["text"], "title": info["title"], "work": info["work"], "author": info["author"],
+                "lang": info["lang"], "ref": stream[at]["u"], "pos": (info["chunk"]["index"] or 0) * 100000 + at,
+                "left": strip(stream[max(0, at - width):at]), "kw": strip(stream[at:end]), "right": strip(stream[end:end + width]),
+            })
+        if len(state["hits"]) >= MAX_HITS:
+            state["hits"], state["done"], state["capped"] = state["hits"][:MAX_HITS], True, True
+            return
+    if hits:
+        state["after"] = hits[-1]["sort"]
+    if len(hits) < 100:
+        state["done"] = True
+
+
 @blueprint.get("/concordance/")
 def concordance_route():
     q = (request.args.get("q") or "").strip()
     mode = request.args.get("mode", "form")
     mode = mode if mode in MODES else "form"
     width = min(30, max(1, request.args.get("width", 6, type=int)))
-    limit = min(5000, max(1, request.args.get("limit", 500, type=int)))
-    out = {"q": q, "mode": mode, "width": width, "total": 0, "texts": 0, "chunks": 0, "complete": True, "hits": []}
+    page = max(1, request.args.get("page", 1, type=int))
+    size = min(500, max(1, request.args.get("size", request.args.get("limit", 100, type=int), type=int)))
+    out = {"q": q, "mode": mode, "width": width, "page": page, "size": size, "total": 0, "texts": 0, "chunks": 0,
+           "complete": True, "more": False, "capped": False, "hits": []}
     terms = q.split()
     if not terms:
         return jsonify(out)
     lemma = mode == "lemma"
     tests = [term_test(term, lemma) for term in terms]
     fields = SOURCE + (["annotations"] if lemma else ["passages.ref", "passages.text"])
-    body = {"query": {"bool": {"must": [candidates(terms, mode)], "filter": filters()}}, "_source": fields, "track_total_hits": True}
-    es, texts = indexer.client(), set()
+    body = {"query": {"bool": {"must": [candidates(terms, mode)], "filter": filters()}}, "_source": fields}
+    key = (q, mode, width, tuple(sorted(values("lang"))), tuple(sorted(values("corpus"))), tuple(sorted(values("scope"))),
+           request.args.get("from", ""), request.args.get("to", ""), generation())
+    state = concordance_state(key)
+    need = page * size
     try:
-        for hit in scroll(es, body):
-            source = hit["_source"]
-            out["chunks"] += 1
-            stream = chunk_stream(source, lemma)
-            info = describe(source)
-            for at in range(0, len(stream) - len(tests) + 1):
-                if not all(test(stream[at + step]) for step, test in enumerate(tests)):
-                    continue
-                end = at + len(tests)
-                if len(out["hits"]) >= limit:
-                    out["complete"] = False
-                    break
-                texts.add(info["text"])
-                strip = lambda items: [{"t": item["t"], "u": item["u"]} for item in items]
-                out["hits"].append({
-                    "text": info["text"], "title": info["title"], "work": info["work"], "author": info["author"],
-                    "lang": info["lang"], "ref": stream[at]["u"], "pos": (info["chunk"]["index"] or 0) * 100000 + at,
-                    "left": strip(stream[max(0, at - width):at]), "kw": strip(stream[at:end]), "right": strip(stream[end:end + width]),
-                })
-            if not out["complete"]:
-                break
+        with state["lock"]:
+            es = indexer.client()
+            while len(state["hits"]) <= need and not state["done"]:
+                advance(es, state, body, tests, lemma, width)
+            hits = state["hits"][need - size:need]
+            out.update({"total": len(state["hits"]), "texts": len(state["texts"]), "chunks": state["chunks"] or 0,
+                        "complete": state["done"], "capped": state["capped"], "more": len(state["hits"]) > need, "hits": hits})
     except Exception as error:
+        with CONCORDANCE_LOCK:
+            CONCORDANCES.pop(key, None)
         return failed(error)
-    out["total"], out["texts"] = len(out["hits"]), len(texts)
     return jsonify(out)
 
 
