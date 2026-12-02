@@ -152,13 +152,37 @@ def passages_query(q: str, hits: int = 3) -> dict:
                            "fields": {"passages.text.folded": {"fragment_size": 220, "number_of_fragments": 1, "no_match_size": 220}}}}}}
 
 
+def collection_hits(q: str, start: int = 0, limit: int = 8) -> tuple:
+    snap, found, langs = hierarchy.snapshot(), shape(), values("lang")
+    within = None
+    for value in values("scope"):
+        kind, _, identifier = value.partition(":")
+        below = hierarchy.descendants(identifier) if kind == "collection" else None
+        within = (within or set()) | (below[0] if below else set())
+    keys = []
+    for key, node in snap.nodes.items():
+        if node.resource or node.identifier == config.ROOT_ID or not found.below.get(key):
+            continue
+        if langs and not any(found.langs.get(key, Counter()).get(lang) for lang in langs):
+            continue
+        if within is not None and node.identifier not in within:
+            continue
+        keys.append(key)
+    words = [word for word in loose(q).split() if word]
+    hits = [key for key in ranked(q, keys, found) if matches(found, key, words) == len(words)]
+    parents = parents_of(snap)
+    return len(hits), [{"id": snap.nodes[key].identifier, "label": snap.nodes[key].title, "kind": found.kinds.get(key, "collection"),
+                        "count": len(found.below[key]), "path": path_of(snap, parents, key)[-2:]} for key in hits[start:start + limit]]
+
+
 @blueprint.get("/search/")
 def search_route():
     q = (request.args.get("q") or "").strip()
     kind = request.args.get("kind", "all")
+    kind = "collection" if kind == "work" else kind
     page = max(1, request.args.get("page", 1, type=int))
     size = min(50, max(1, request.args.get("size", 10, type=int)))
-    out = {"q": q, "kind": kind, "page": page, "size": size, "total": 0, "works": 0, "passages": 0, "items": []}
+    out = {"q": q, "kind": kind, "page": page, "size": size, "total": 0, "collections": 0, "works": 0, "passages": 0, "items": []}
     if not q:
         return jsonify(out)
     offset = (page - 1) * size
@@ -168,6 +192,11 @@ def search_route():
     try:
         works = []
         if kind != "passage":
+            if kind == "collection":
+                out["collections"], out["nodes"] = collection_hits(q, offset, size)
+            else:
+                out["collections"], nodes = collection_hits(q)
+                out["nodes"] = nodes if page == 1 else []
             found = es.search(index=config.CHUNKS_INDEX, body={
                 "query": {"bool": {"must": [works_query(q)], "filter": flt}}, "collapse": {"field": "text_urn"},
                 "from": offset, "size": size, "_source": SOURCE, "track_total_hits": False,
@@ -175,7 +204,7 @@ def search_route():
             out["works"] = found["aggregations"]["texts"]["value"]
             works = [{"type": "work", **describe(hit["_source"])} for hit in found["hits"]["hits"]]
         out["items"] = works
-        if kind != "work" and len(works) < size:
+        if kind != "collection" and len(works) < size:
             start = max(0, offset - out["works"]) if not works else 0
             found = es.search(index=config.CHUNKS_INDEX, body={
                 "query": {"bool": {"must": [passages_query(q)], "filter": flt}},
@@ -186,7 +215,7 @@ def search_route():
                 shown = [{"ref": ((item.get("fields") or {}).get("passages.ref") or [None])[0],
                           "html": " ".join((item.get("highlight") or {}).get("passages.text.folded", [""])[:1])} for item in inner]
                 out["items"].append({"type": "passage", **describe(hit["_source"]), "hits": shown})
-        elif kind != "work":
+        elif kind != "collection":
             found = es.search(index=config.CHUNKS_INDEX, body={
                 "query": {"bool": {"must": [passages_query(q, 0)], "filter": flt}}, "size": 0, "track_total_hits": True})
             out["passages"] = found["hits"]["total"]["value"]
