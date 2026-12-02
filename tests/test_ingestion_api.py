@@ -374,3 +374,30 @@ def test_a_text_that_takes_too_long_is_stopped(tmp_path, monkeypatch):
                                  "base": {}, "timeout": 1})
     assert result["status"] == "error" and "stopped after 1 s" in result["messages"][0]
     assert not (tmp_path / "x.jsonl.gz").exists() and not (tmp_path / "x.jsonl.gz.part").exists()
+
+
+def test_preview_runs_inside_the_saxon_lock(api, monkeypatch):
+    """The preview runs Saxon in a request thread: it must take dapytains' Saxon lock like document requests"""
+    from contextlib import contextmanager
+
+    from app.ingestion import routes
+
+    state = {"inside": False, "seen_inside": None}
+
+    @contextmanager
+    def spy():
+        state["inside"] = True
+        try:
+            yield
+        finally:
+            state["inside"] = False
+
+    def fake_preview(path, corpus=None, chunks=2):
+        state["seen_inside"] = state["inside"]
+        return {"status": "valid"}
+
+    monkeypatch.setattr(routes, "saxon_thread", spy)
+    monkeypatch.setattr(routes, "preview", fake_preview)
+    answer = api.client.post("/ingestion/preview", headers=AUTH, content_type="multipart/form-data",
+                             data={"file": (io.BytesIO(tei("urn:x:1").encode("utf-8")), "one.xml")})
+    assert answer.status_code == 200 and state["seen_inside"] is True

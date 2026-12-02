@@ -22,7 +22,6 @@ import json
 import logging
 import os
 from pathlib import Path
-import saxonche
 from dapytains.app.app import msg_4xx
 from dapytains.app.database import db, Collection, Navigation
 from dapytains.app.transformer import Transformer
@@ -148,7 +147,7 @@ class CustomXSLTransformer(Transformer):
 
 
 def get_xml_passage_as_string(collection: Collection, ref: str, end: str, tree: str) -> str:
-    with saxonche.PySaxonProcessor() as processor:
+    with get_processor() as processor:
         doc = Document(collection.filepath, processor=processor)
         passage: str = ET.tostring(
             doc.get_passage(ref_or_start=ref, end=end, tree=tree), encoding=str

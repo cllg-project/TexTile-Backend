@@ -30,7 +30,7 @@ try:  # read .env like the application does
 except ImportError:
     pass
 
-EXPECTED_DAPYTAINS = "1.0.0rc4"
+EXPECTED_DAPYTAINS = "1.0.0rc5"
 EXPECTED_CONTEXT = "https://dtsapi.org/context/v1.0.json"
 EXPECTED_DTS_VERSION = "1.0"
 HIGH_WATERMARK_PERCENT = 90          # Elasticsearch's default: it stops allocating new shards past this

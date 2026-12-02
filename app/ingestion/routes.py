@@ -8,6 +8,7 @@ from flask import Blueprint, Response, jsonify, request
 from werkzeug.utils import secure_filename
 
 from dapytains.app.database import db
+from dapytains.processor import saxon_thread
 
 from . import catalog, changes, config, edits, jobs, pipeline, sources, taggers
 from .models import Corpus, Job, Text
@@ -406,7 +407,9 @@ def preview_route():
     with tempfile.TemporaryDirectory(prefix="upload-") as folder:
         path = os.path.join(folder, secure_filename(upload.filename) or "text.xml")
         upload.save(path)
-        return jsonify(preview(path, corpus))
+        # preview runs Saxon in a request thread: one Saxon user at a time, thread attached
+        with saxon_thread():
+            return jsonify(preview(path, corpus))
 
 
 def chunks_route():

@@ -140,7 +140,7 @@ Everything is JSON unless stated otherwise. Examples use `localhost:5000`.
 
 ### DTS
 
-Answers follow **DTS 1.0** as produced by MyDapytains `1.0.0rc4`: `@context` is
+Answers follow **DTS 1.0** as produced by MyDapytains `1.0.0rc5`: `@context` is
 `https://dtsapi.org/context/v1.0.json` and `dtsVersion` is `1.0`, both taken from the library.
 
 ```http

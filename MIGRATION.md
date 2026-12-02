@@ -63,7 +63,7 @@ one: `flask data prerender-to-json --out refs.json --workers 4` (same command as
 
 ```bash
 git pull                                   # or check out the release
-pip install -r requirements.txt            # dapytains is now pinned to 1.0.0rc4 (it was unpinned)
+pip install -r requirements.txt            # dapytains is now pinned to 1.0.0rc5 (it was unpinned)
 pip install -r requirements-dev.txt        # only to run the tests: pytest
 python migrate.py check --refs refs.json
 ```
