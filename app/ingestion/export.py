@@ -22,6 +22,10 @@ def clean(value: Optional[str]) -> str:
     return re.sub(r"\s+", " ", value or "").strip()
 
 
+def squeeze(value: Optional[str]) -> str:
+    return re.sub(r"(\s)\s+", r"\1", value or "")
+
+
 def header_meta(root) -> dict:
     def text(el):
         return clean("".join(el.itertext())) if el is not None else ""
@@ -188,7 +192,7 @@ def chunk_documents(doc, base: dict, urn: str, sty: Stylesheets, overlap: int = 
 
     def leaf_text(ref):
         if ref not in memo:
-            memo[ref] = sty.run(sty.text, sty.node(safe_passage(doc, ref, ref, tree))).strip()
+            memo[ref] = squeeze(sty.run(sty.text, sty.node(safe_passage(doc, ref, ref, tree)))).strip()
         return memo[ref]
 
     for k, c in enumerate(chunks):
@@ -217,6 +221,8 @@ def chunk_documents(doc, base: dict, urn: str, sty: Stylesheets, overlap: int = 
             prev=chunk_id(urn, chunks[k - 1]) if k else "", next=chunk_id(urn, chunks[k + 1]) if k + 1 < len(chunks) else "",
             passages=json.dumps(nested, ensure_ascii=False))
         out = json.loads(sty.run(sty.elastic, node, **params))
+        if isinstance(out.get("text"), str):
+            out["text"] = squeeze(out["text"])
         if lang:
             out["lang"] = lang
         if out.get("lang"):

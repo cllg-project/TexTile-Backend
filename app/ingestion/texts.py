@@ -10,6 +10,7 @@ from sqlalchemy import func, select
 from ..search_routes import hierarchy
 from ..search_routes.text import fold
 from . import config, indexer, taggers
+from .export import squeeze
 from .models import Corpus, NodeSource, Text
 
 blueprint = Blueprint("texts", __name__, url_prefix="/texts")
@@ -464,7 +465,7 @@ def read_route():
                 index = (hit["_source"].get("chunk") or {}).get("index") or 0
                 for leaf in hit["_source"].get("passages") or []:
                     if section_key(leaf, index) == wanted:
-                        lines.append({"ref": leaf.get("ref"), "sec": wanted, "text": leaf.get("text") or ""})
+                        lines.append({"ref": leaf.get("ref"), "sec": wanted, "text": squeeze(leaf.get("text") or "").strip()})
     except Exception as error:
         return failed(error)
     source = first[0]["_source"]
