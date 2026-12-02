@@ -18,7 +18,7 @@ def site_url() -> str:
 
 
 def link_for(purpose: str, token: str) -> str:
-    return f"{site_url()}/account.html?{'reset' if purpose == 'reset' else 'invite'}={token}"
+    return f"{site_url()}/account?{'reset' if purpose == 'reset' else 'invite'}={token}"
 
 
 def body() -> dict:

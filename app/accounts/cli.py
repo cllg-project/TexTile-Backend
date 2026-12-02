@@ -35,7 +35,7 @@ def invite(email, role, site):
         except auth.AccountError as error:
             fail(error)
         base = (site or os.getenv("PUBLIC_SITE_URL") or "http://localhost:8000").rstrip("/")
-        link = f"{base}/account.html?invite={token}"
+        link = f"{base}/account?invite={token}"
         sent = mail.send(email, "invite", link, auth.invite_days())
         click.echo(link)
         click.echo("sent by mail" if sent else "not sent, mail is not set up: give the link yourself")
