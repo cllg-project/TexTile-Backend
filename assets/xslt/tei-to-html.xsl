@@ -172,6 +172,15 @@
   <xsl:template match="p">
     <p class="tei-p"><xsl:call-template name="indent"><xsl:with-param name="min" select="1"/></xsl:call-template><xsl:apply-templates/></p>
   </xsl:template>
+  <!-- Lexicon entry: hanging indent, the lemma sticks out at the left. Printed line breaks become spaces. -->
+  <xsl:template match="p[@type = 'entry']">
+    <p class="tei-p tei-entry" data-type="entry" style="padding-left:2em;text-indent:-2em;margin:.35em 0">
+      <xsl:if test="@n"><xsl:attribute name="id" select="'n-' || f:cite-path(.)"/></xsl:if>
+      <xsl:apply-templates/>
+    </p>
+  </xsl:template>
+  <xsl:template match="p[@type = 'entry']//lb[not(@break = 'no')]" priority="3"><xsl:text> </xsl:text></xsl:template>
+  <xsl:template match="p[@type = 'entry']//lb[@break = 'no']" priority="3"/>
   <xsl:template match="ab">
     <p class="tei-ab"><xsl:apply-templates/></p>
   </xsl:template>
@@ -338,7 +347,7 @@
   <!-- == Other inline == -->
 
   <xsl:template match="seg[@type = 'lemma']">
-    <span class="tei-seg tei-lemma"><xsl:apply-templates/></span>
+    <strong class="tei-seg tei-lemma" style="font-weight:700"><xsl:apply-templates/></strong>
   </xsl:template>
   <xsl:template match="seg[@type = 'new-citation']">
     <span class="tei-newcit" title="new citation unit">&#xB6;</span>
@@ -433,7 +442,7 @@
     <span class="tei-space" style="width: {min((xs:integer((@quantity[. castable as xs:integer], '1')[1]), 24))}ch"/>
   </xsl:template>
 
-  <xsl:template match="persName | placeName | name | author | editor | title | date | num">
+  <xsl:template match="persName | placeName | orgName | name | abbr[not(parent::choice)] | author | editor | title | date | num">
     <span class="tei-{local-name()}"><xsl:apply-templates/></span>
   </xsl:template>
 
