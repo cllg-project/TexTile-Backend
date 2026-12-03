@@ -493,10 +493,12 @@ def chunks_route():
 
 
 def add_routes(app) -> None:
+    from .audience import blueprint as audience
     from .site import blueprint as site
     from .texts import blueprint as texts
 
     app.register_blueprint(blueprint)
     app.register_blueprint(texts)
     app.register_blueprint(site)
+    app.register_blueprint(audience)
     app.add_url_rule("/chunks/", "chunks_route", chunks_route)
