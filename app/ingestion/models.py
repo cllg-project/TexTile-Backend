@@ -244,3 +244,12 @@ class Asset(db.Model):
             "created": self.created.isoformat() if self.created else None,
             "used": self.used.isoformat() if self.used else None,
         }
+
+
+class SiteEntry(db.Model):
+    __tablename__ = "site_entry"
+
+    key = db.Column(db.String, primary_key=True)
+    value = db.Column(JSON)
+    user = db.Column(db.String)
+    updated = db.Column(db.DateTime, default=now, onupdate=now)
