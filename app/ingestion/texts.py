@@ -406,6 +406,7 @@ TYPES = {"author": "author", "auteur": "author", "person": "author", "personne":
          "groupe d'oeuvres": "group", "work group": "group", "workgroup": "group", "collection": "collection", "corpus": "corpus"}
 ORDER = {"corpus": 0, "collection": 1, "group": 2, "author": 3, "work": 4, "text": 5}
 ALT_TERMS = {"alternative", "title", "altname", "altlabel", "alternatename", "othername"}
+PAGE = 100
 
 
 class Shape(NamedTuple):
@@ -568,6 +569,11 @@ def aliased(item: dict, found: Shape, key: int, q: str) -> dict:
     return {**item, "also": name} if name else item
 
 
+def first_letter(label: str) -> str:
+    folded = fold(label).lstrip(" \"'([")
+    return (folded[:1] or "#").upper()
+
+
 @blueprint.get("/scopes/")
 def scopes_route():
     q = request.args.get("q") or ""
@@ -611,19 +617,37 @@ def dublin(collection: Optional[Collection]) -> List[dict]:
     return out
 
 
+def page_args() -> Tuple[int, int]:
+    start = max(0, request.args.get("start", 0, type=int))
+    limit = min(500, max(1, request.args.get("limit", PAGE, type=int)))
+    return start, limit
+
+
+def parent_items(snap, found: Shape, parents: Dict[int, List[int]], key: int) -> List[dict]:
+    out = []
+    for above in parents.get(key, []):
+        node = snap.nodes.get(above)
+        if node is None or node.resource or node.identifier == config.ROOT_ID:
+            continue
+        out.append({"id": node.identifier, "label": node.title, "kind": found.kinds.get(above, "collection"),
+                    "path": path_of(snap, parents, above)})
+    return sorted(out, key=lambda item: (len(item["path"]), fold(item["label"])))
+
+
 @blueprint.get("/browse/")
 def browse_route():
     identifier = (request.args.get("id") or "").strip() or config.ROOT_ID
+    start, limit = page_args()
     snap, found = hierarchy.snapshot(), shape()
     key = snap.by_identifier.get(identifier)
     if key is None or snap.nodes[key].resource:
         return jsonify({"message": "unknown collection"}), 404
     node = snap.nodes[key]
+    kids = [child for child in snap.children.get(key, []) if child in snap.nodes and found.below.get(child)]
+    kids.sort(key=lambda child: (ORDER.get(found.kinds.get(child), 9), fold(snap.nodes[child].title)))
     children = []
-    for child in snap.children.get(key, []):
-        other = snap.nodes.get(child)
-        if other is None or not found.below.get(child):
-            continue
+    for child in kids[start:start + limit]:
+        other = snap.nodes[child]
         item = {"id": other.identifier, "label": other.title, "kind": found.kinds.get(child, "collection")}
         if other.resource:
             item["lang"] = found.text_langs.get(other.identifier) or ""
@@ -632,7 +656,7 @@ def browse_route():
             if item["count"] == 1:
                 item["text"] = next(iter(found.below[child]))
         children.append(item)
-    children.sort(key=lambda item: (ORDER.get(item["kind"], 9), fold(item["label"])))
+    kinds = Counter(found.kinds.get(child, "collection") for child in kids)
     path = [] if identifier == config.ROOT_ID else ancestors(identifier)
     for item in path:
         item["kind"] = found.kinds.get(snap.by_identifier.get(item["id"]), "collection")
@@ -641,23 +665,34 @@ def browse_route():
     return jsonify({
         "id": node.identifier, "label": node.title, "kind": "root" if identifier == config.ROOT_ID else found.kinds.get(key, "collection"),
         "description": node.description or "", "count": len(found.below.get(key, ())), "langs": langs,
-        "meta": dublin(row), "path": path, "children": children[:5000], "more": len(children) > 5000,
+        "meta": dublin(row), "path": path, "parents": parent_items(snap, found, parents_of(snap), key), "alts": found.alts.get(key, []),
+        "children": children, "kinds": dict(kinds), "total": len(kids), "start": start, "limit": limit,
+        "more": start + limit < len(kids),
     })
 
 
 @blueprint.get("/authors/")
 def authors_route():
     lang = (request.args.get("lang") or "").strip()
+    q = (request.args.get("q") or "").strip()
+    letter = (request.args.get("letter") or "").strip().upper()
+    start, limit = page_args()
     snap, found = hierarchy.snapshot(), shape()
-    items = []
+    counts = {}
     for key, kind in found.kinds.items():
         if kind not in ("author", "group"):
             continue
         count = found.langs.get(key, Counter()).get(lang, 0) if lang else len(found.below.get(key, ()))
         if count:
-            items.append({"id": snap.nodes[key].identifier, "label": snap.nodes[key].title, "kind": kind, "count": count})
-    items.sort(key=lambda item: fold(item["label"]))
-    return jsonify({"lang": lang, "authors": items})
+            counts[key] = count
+    letters = sorted({first_letter(found.titles.get(key, "")) for key in counts})
+    keys = [key for key in counts if not letter or first_letter(found.titles.get(key, "")) == letter]
+    keys = ranked(q, keys, found) if q else sorted(keys, key=lambda key: fold(found.titles.get(key, "")))
+    top = max(counts, key=lambda key: (counts[key], -len(found.titles.get(key, ""))), default=None)
+    items = [aliased({"id": snap.nodes[key].identifier, "label": snap.nodes[key].title, "kind": found.kinds[key], "count": counts[key]}, found, key, q)
+             for key in keys[start:start + limit]]
+    return jsonify({"lang": lang, "q": q, "letter": letter, "letters": letters, "total": len(keys), "start": start, "limit": limit,
+                    "more": start + limit < len(keys), "top": snap.nodes[top].identifier if top is not None else None, "authors": items})
 
 
 def units_of(identifier: str) -> List[str]:
