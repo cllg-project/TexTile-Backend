@@ -8,9 +8,9 @@ from flask import Blueprint, Response, jsonify, request
 from werkzeug.utils import secure_filename
 
 from dapytains.app.database import db
-from dapytains.processor import saxon_thread
+from dapytains.processor import get_processor, saxon_thread
 
-from . import catalog, changes, config, edits, jobs, pipeline, sources, taggers
+from . import assets, catalog, changes, config, edits, jobs, pipeline, sources, taggers
 from .models import Corpus, Job, Text
 from .preview import preview
 
@@ -40,7 +40,8 @@ def admin(view):
                 return message("sign in again, the session is over or the token is wrong", 401)
         try:
             return view(*args, **kwargs)
-        except (pipeline.IngestError, catalog.CatalogError, edits.EditError, sources.SourceError, taggers.ModelError) as error:
+        except (pipeline.IngestError, catalog.CatalogError, edits.EditError, sources.SourceError, taggers.ModelError,
+                assets.AssetError) as error:
             db.session.rollback()
             return message(str(error), 400)
     return wrapper
@@ -410,6 +411,75 @@ def preview_route():
         # preview runs Saxon in a request thread: one Saxon user at a time, thread attached
         with saxon_thread():
             return jsonify(preview(path, corpus))
+
+
+@blueprint.get("/assets")
+@admin
+def assets_route():
+    return jsonify({"files": assets.listing(), "corpora": assets.corpora()})
+
+
+@blueprint.get("/assets/<kind>/<ident>")
+@admin
+def asset_route(kind, ident):
+    return Response(assets.content(kind, ident), mimetype="application/xml")
+
+
+@blueprint.post("/assets/<kind>")
+@admin
+def save_asset_route(kind):
+    if (request.content_length or 0) > 2 * assets.MAX_SIZE:
+        return message("the file is too big", 413)
+    upload = request.files.get("file")
+    if upload is not None and upload.filename:
+        data, name, note, then = upload.read(assets.MAX_SIZE + 1), upload.filename, request.form.get("note"), request.form.get("use")
+    else:
+        body = request.get_json(silent=True) or {}
+        data, name, note, then = str(body.get("content") or "").encode("utf-8"), body.get("name"), body.get("note"), body.get("use")
+    with saxon_thread(), get_processor() as processor:
+        row = assets.store(kind, name or "", data, note or "", changes.actor()[1], processor)
+    if then in (True, "1", "true", "yes", "on"):
+        row = assets.use(kind, row.id)
+    return jsonify(row.json()), 201
+
+
+def rerun_options(name: str) -> dict:
+    corpus = pipeline.get_corpus(name)
+    return {"ref": corpus.commit} if sources.is_url(corpus.source) and corpus.commit else {}
+
+
+@blueprint.post("/assets/<kind>/<ident>/use")
+@admin
+def use_asset_route(kind, ident):
+    data = request.get_json(silent=True) or {}
+    row = assets.use(kind, ident)
+    queued = []
+    if data.get("run") and assets.AFTER[kind] == "run":
+        queued = [jobs.enqueue(name, "run", rerun_options(name)).json() for name in assets.corpora()]
+    return jsonify({"kind": kind, "active": row.json() if row is not None else None, "after": assets.AFTER[kind], "jobs": queued})
+
+
+@blueprint.post("/assets/<kind>/<ident>/try")
+@admin
+def try_asset_route(kind, ident):
+    data = request.get_json(silent=True) or {}
+    identifier = (data.get("text") or "").strip()
+    if not identifier:
+        return message("missing: text", 400)
+    try:
+        with saxon_thread(), get_processor() as processor:
+            return jsonify(assets.attempt(kind, ident, identifier, processor))
+    except assets.AssetError:
+        raise
+    except Exception as error:
+        return message(f"{type(error).__name__}: {assets.first_error(error)}", 400)
+
+
+@blueprint.delete("/assets/<kind>/<ident>")
+@admin
+def remove_asset_route(kind, ident):
+    assets.remove(kind, ident)
+    return jsonify({"removed": True})
 
 
 def chunks_route():

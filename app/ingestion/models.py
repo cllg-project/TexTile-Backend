@@ -220,3 +220,27 @@ class Change(db.Model):
     created = db.Column(db.DateTime, default=now)
     updated = db.Column(db.DateTime, default=now, onupdate=now)
     applied = db.Column(db.DateTime)
+
+
+class Asset(db.Model):
+    __tablename__ = "ingest_asset"
+
+    id = db.Column(db.Integer, primary_key=True)
+    kind = db.Column(db.String, nullable=False, index=True)
+    name = db.Column(db.String, nullable=False)
+    sha = db.Column(db.String, nullable=False)
+    size = db.Column(db.Integer, nullable=False, default=0)
+    path = db.Column(db.String, nullable=False)
+    note = db.Column(db.Text)
+    user = db.Column(db.String)
+    active = db.Column(db.Boolean, nullable=False, default=False)
+    created = db.Column(db.DateTime, default=now)
+    used = db.Column(db.DateTime)
+
+    def json(self) -> dict:
+        return {
+            "id": self.id, "kind": self.kind, "name": self.name, "version": self.sha[:8], "size": self.size,
+            "note": self.note or "", "user": self.user or "", "active": bool(self.active),
+            "created": self.created.isoformat() if self.created else None,
+            "used": self.used.isoformat() if self.used else None,
+        }

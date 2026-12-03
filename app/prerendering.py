@@ -75,7 +75,7 @@ class DiskPrerenderedCacheClass:
         filename_parts = [self.safe_filename(tree), self.safe_filename(ref)]
         if end:
             filename_parts.append(self.safe_filename(end))
-        filename_parts.append(self.safe_filename(media))
+        filename_parts.append(self.safe_filename(media_key(media)))
         filename = "__".join(filename_parts) + ".prerender"
         return base / filename
 
@@ -117,6 +117,21 @@ class DiskPrerenderedCacheClass:
 DiskPrerenderedCache = DiskPrerenderedCacheClass(verbose=bool(int(os.getenv("VERBOSE_CACHE", "0"))))
 
 
+def media_key(media: str) -> str:
+    if media != "html":
+        return media
+    from .ingestion import assets
+    found = assets.tag("html")
+    return f"{media}@{found}" if found else media
+
+
+def stylesheet_for(media: str, default: str) -> str:
+    if media != "html":
+        return default
+    from .ingestion import assets
+    return assets.path("html")
+
+
 class CustomXSLTransformer(Transformer):
     def __init__(self, xslts: Dict[str, str], media_type_mapping: Dict[str, str] = None):
         super().__init__(supported_media_types=set(xslts.keys()))
@@ -130,7 +145,7 @@ class CustomXSLTransformer(Transformer):
         with get_processor() as processor:
             xslt_proc = processor.new_xslt30_processor()
             xslt_proc.set_cwd(".")
-            transformer = xslt_proc.compile_stylesheet(stylesheet_file=self.xslts[media])
+            transformer = xslt_proc.compile_stylesheet(stylesheet_file=stylesheet_for(media, self.xslts[media]))
             document_builder = processor.new_document_builder()
             if not isinstance(document, str):
                 document = ET.tostring(document, encoding=str)

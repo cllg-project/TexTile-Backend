@@ -5,7 +5,7 @@ import threading
 from itertools import islice
 from typing import Optional
 
-from . import config, export, prepare, sources
+from . import assets, config, export, prepare, sources
 from .models import Corpus
 from .pipeline import IngestError, stylesheet_paths
 from .prepare import prepare_text
@@ -43,7 +43,7 @@ def preview(path: str, corpus: Optional[Corpus] = None, chunks: int = 2) -> dict
         result = prepare_text({
             "identifier": os.path.basename(path), "source": path, "target": target, "xsl": xsl,
             "params": (corpus.params or {}) if corpus is not None else {}, "keep": True,
-            "rng": config.rng_path(), "sch": config.sch_path(), "timeout": config.text_timeout(),
+            "rng": assets.path("rng"), "sch": assets.path("sch"), "timeout": config.text_timeout(),
             "auto_cite": config.auto_cite_words(),
         })
         out = {
@@ -68,7 +68,7 @@ def sample_chunks(path: str, lang: str, count: int) -> list:
 
     from .export import chunk_documents, stylesheets
 
-    sty = stylesheets(config.html_xsl())
+    sty = stylesheets(assets.path("html"), assets.path("text"), assets.path("elastic"))
     doc = Document(path, sty.proc)
     base = {"corpus": "preview", "author": {}, "work": {}, "edition": {}, "text_title": os.path.basename(path)}
     found = []

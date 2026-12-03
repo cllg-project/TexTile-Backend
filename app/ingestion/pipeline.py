@@ -10,7 +10,7 @@ from typing import Callable, Dict, Iterable, Iterator, List, Optional
 
 from dapytains.app.database import Collection, db
 
-from . import catalog, config, indexer, lemmas, metadata, sources, taggers
+from . import assets, catalog, config, indexer, lemmas, metadata, sources, taggers
 from .export import derive_text, read_documents
 from .manifest import combine, file_sha, files_sha, name_sha
 from .models import Corpus, Job, Text
@@ -143,7 +143,7 @@ def retire(row: Text) -> bool:
 
 
 def output_key() -> str:
-    return files_sha([config.html_xsl(), config.TEXT_XSL, config.ELASTIC_XSL], extra={"version": config.OUTPUT_VERSION})
+    return files_sha([config.html_xsl(), assets.path("text"), assets.path("elastic")], extra={"version": config.OUTPUT_VERSION})
 
 
 def restamp(path: str, base: dict) -> None:
@@ -159,7 +159,8 @@ def restamp(path: str, base: dict) -> None:
 def scan(corpus: Corpus, folder: str, parsed: catalog.Parsed, force: bool, report: dict):
     xsl = stylesheet_paths(corpus, folder)
     cite = config.auto_cite_words()
-    tei_key = files_sha([*xsl, config.rng_path(), config.sch_path()], extra={**(corpus.params or {}), "auto cite": cite, "cite rule": 2})
+    rng, sch = assets.path("rng"), assets.path("sch")
+    tei_key = files_sha([*xsl, rng, sch], extra={**(corpus.params or {}), "auto cite": cite, "cite rule": 2})
     rows = {row.identifier: row for row in Text.query.filter_by(corpus_id=corpus.id)}
     owned = catalog.owners(parsed.resources, corpus)
     jobs, counts = [], Counter()
@@ -189,7 +190,7 @@ def scan(corpus: Corpus, folder: str, parsed: catalog.Parsed, force: bool, repor
         jobs.append({
             "identifier": identifier, "source": obj.filepath, "path": relative, "sha": sha, "key": key, "change": change,
             "target": config.path("tei", corpus.name, key[:2], key[:16], os.path.basename(obj.filepath)),
-            "xsl": xsl, "params": corpus.params or {}, "rng": config.rng_path(), "sch": config.sch_path(),
+            "xsl": xsl, "params": corpus.params or {}, "rng": rng, "sch": sch,
             "timeout": config.text_timeout(), "auto_cite": cite,
         })
     report["texts"] = dict(counts, total=len(parsed.resources))
@@ -272,6 +273,7 @@ def stamp(rows: Iterable[Text], corpora: Dict[int, Corpus]) -> int:
 
 def derive(corpora: List[Corpus], workers: int, tracker: Tracker, report: dict, force: bool = False) -> None:
     out_key, limit = output_key(), str(config.text_timeout())
+    html, text, elastic = assets.path("html"), assets.path("text"), assets.path("elastic")
     tops = roots()
     jobs, keys, rows, counts = [], {}, {}, Counter()
     for corpus in corpora:
@@ -297,8 +299,8 @@ def derive(corpora: List[Corpus], workers: int, tracker: Tracker, report: dict, 
             rows[row.identifier], keys[row.identifier] = row, (key, meta)
             jobs.append({
                 "identifier": row.identifier, "filepath": row.stored, "docs": target, "lang": row.lang,
-                "base": base, "render": True, "html": config.html_xsl(), "text": config.TEXT_XSL,
-                "elastic": config.ELASTIC_XSL, "timeout": config.text_timeout(),
+                "base": base, "render": True, "html": html, "text": text,
+                "elastic": elastic, "timeout": config.text_timeout(),
             })
     db.session.commit()
     tracker.step("chunks", len(jobs))
