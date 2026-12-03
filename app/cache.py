@@ -126,3 +126,22 @@ def default_cache() -> DiskCache:
 
 
 disk_cache = default_cache()
+
+
+PUBLIC_PATHS = ("/texts/", "/collection", "/navigation/", "/document/", "/chunks/", "/site/home", "/site/news")
+
+
+def browser_seconds() -> int:
+    return max(0, int(os.getenv("PUBLIC_CACHE_SECONDS", "0") or 0))
+
+
+def add_browser_cache(app) -> None:
+    from flask import request
+
+    @app.after_request
+    def browser_cache(response):
+        seconds = browser_seconds()
+        if (seconds and request.method == "GET" and response.status_code == 200 and request.path.startswith(PUBLIC_PATHS)
+                and "Cache-Control" not in response.headers and not request.headers.get("Authorization")):
+            response.headers["Cache-Control"] = f"public, max-age={seconds}"
+        return response
