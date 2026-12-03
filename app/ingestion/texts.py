@@ -3,7 +3,7 @@ import re
 import threading
 import unicodedata
 from collections import Counter, OrderedDict
-from typing import Dict, Iterable, Iterator, List, NamedTuple, Optional, Set
+from typing import Dict, Iterable, Iterator, List, NamedTuple, Optional, Set, Tuple
 
 from dapytains.app.database import Collection, db
 from flask import Blueprint, jsonify, request
@@ -171,8 +171,8 @@ def collection_hits(q: str, start: int = 0, limit: int = 8) -> tuple:
     words = [word for word in loose(q).split() if word]
     hits = [key for key in ranked(q, keys, found) if matches(found, key, words) == len(words)]
     parents = parents_of(snap)
-    return len(hits), [{"id": snap.nodes[key].identifier, "label": snap.nodes[key].title, "kind": found.kinds.get(key, "collection"),
-                        "count": len(found.below[key]), "path": path_of(snap, parents, key)[-2:]} for key in hits[start:start + limit]]
+    return len(hits), [aliased({"id": snap.nodes[key].identifier, "label": snap.nodes[key].title, "kind": found.kinds.get(key, "collection"),
+                                "count": len(found.below[key]), "path": path_of(snap, parents, key)[-2:]}, found, key, q) for key in hits[start:start + limit]]
 
 
 @blueprint.get("/search/")
@@ -405,6 +405,7 @@ TYPES = {"author": "author", "auteur": "author", "person": "author", "personne":
          "work": "work", "oeuvre": "work", "opus": "work", "group": "group", "group of works": "group", "groupe": "group",
          "groupe d'oeuvres": "group", "work group": "group", "workgroup": "group", "collection": "collection", "corpus": "corpus"}
 ORDER = {"corpus": 0, "collection": 1, "group": 2, "author": 3, "work": 4, "text": 5}
+ALT_TERMS = {"alternative", "title", "altname", "altlabel", "alternatename", "othername"}
 
 
 class Shape(NamedTuple):
@@ -414,6 +415,8 @@ class Shape(NamedTuple):
     words: Dict[int, str]
     titles: Dict[int, str]
     text_langs: Dict[str, str]
+    alts: Dict[int, List[str]]
+    heads: Dict[int, str]
 
 
 def loose(value: str) -> str:
@@ -430,13 +433,32 @@ def declared_type(value) -> Optional[str]:
     return None
 
 
-def declared_types() -> Dict[int, str]:
-    found = {}
-    for key, data in db.session.query(Collection.id, Collection.dublin_core).filter(Collection.resource.is_(False)):
-        kind = declared_type((data or {}).get("type")) if data else None
+def term_name(term) -> str:
+    return re.split(r"[:/#}]", str(term or ""))[-1].lower()
+
+
+def texts_of(value) -> List[str]:
+    out = []
+    for item in value if isinstance(value, list) else [value]:
+        text = " ".join(str((item.get("value") if isinstance(item, dict) else item) or "").split())
+        if text:
+            out.append(text)
+    return out
+
+
+def node_meta() -> Tuple[Dict[int, str], Dict[int, List[str]], Dict[int, List[str]]]:
+    declared, alts, creators = {}, {}, {}
+    for key, resource, core, more in db.session.query(Collection.id, Collection.resource, Collection.dublin_core, Collection.extensions):
+        core, more = core or {}, more or {}
+        kind = None if resource else declared_type(core.get("type")) if core.get("type") else None
         if kind:
-            found[key] = kind
-    return found
+            declared[key] = kind
+        names = [text for group in (core, more) for term, value in group.items() if term_name(term) in ALT_TERMS for text in texts_of(value)]
+        if names:
+            alts[key] = names
+        if core.get("creator"):
+            creators[key] = texts_of(core["creator"])
+    return declared, alts, creators
 
 
 @ttl_cache(hierarchy.HIERARCHY_CACHE_SECONDS)
@@ -445,7 +467,7 @@ def shape() -> Shape:
     parents = parents_of(snap)
     text_langs = dict(db.session.execute(select(Text.identifier, Text.lang).where(Text.state.isnot(None))).all())
     root = snap.by_identifier.get(config.ROOT_ID)
-    declared = declared_types()
+    declared, named, creators = node_meta()
     kinds: Dict[int, str] = {}
     below: Dict[int, Set[str]] = {}
 
@@ -468,12 +490,19 @@ def shape() -> Shape:
     for key in snap.nodes:
         walk(key, frozenset())
     langs = {key: Counter(text_langs.get(item) or "" for item in found) for key, found in below.items() if not snap.nodes[key].resource}
-    titles, words = {}, {}
+    titles, words, alts, heads = {}, {}, {}, {}
     for key, node in snap.nodes.items():
         titles[key] = node.title
+        names = [*named.get(key, [])]
+        if kinds.get(key) in ("author", "group"):
+            names += creators.get(key, []) + [name for child in snap.children.get(key, [])[:50] for name in creators.get(child, [])]
+        names = [name for name in dict.fromkeys(names) if fold(name) != fold(node.title)][:8]
+        if names:
+            alts[key] = names
         above = [snap.nodes[item].title for item in parents.get(key, []) if item != root]
-        words[key] = loose(" ".join([node.title, node.description or "", node.identifier, *above]))
-    return Shape(kinds, below, langs, words, titles, text_langs)
+        heads[key] = loose(" ".join([node.title, *above]))
+        words[key] = loose(" ".join([node.title, node.description or "", node.identifier, *above, *names, *creators.get(key, [])]))
+    return Shape(kinds, below, langs, words, titles, text_langs, alts, heads)
 
 
 def kind_of(node, kids: List[int], kinds: List[Optional[str]], top: bool) -> str:
@@ -521,9 +550,22 @@ def ranked(q: str, keys: Iterable, found: Shape) -> List[int]:
 
     def rank(key):
         title = loose(found.titles.get(key, ""))
-        return (0 if title.startswith(first) else 1 if first in title else 2, -matches(found, key, words),
-                ORDER.get(found.kinds.get(key), 9), -len(found.below.get(key, ())), title)
+        names = [title, *(loose(name) for name in found.alts.get(key, []))]
+        return (0 if any(name.startswith(first) for name in names) else 1 if any(first in name for name in names) else 2,
+                -matches(found, key, words), ORDER.get(found.kinds.get(key), 9), -len(found.below.get(key, ())), title)
     return sorted(hits, key=rank)
+
+
+def alias(found: Shape, key: int, q: str) -> Optional[str]:
+    words = [word for word in loose(q).split() if word]
+    if not words or all(hit(word, found.heads.get(key, "")) for word in words):
+        return None
+    return next((name for name in found.alts.get(key, []) if any(hit(word, loose(name)) for word in words)), None)
+
+
+def aliased(item: dict, found: Shape, key: int, q: str) -> dict:
+    name = alias(found, key, q)
+    return {**item, "also": name} if name else item
 
 
 @blueprint.get("/scopes/")
@@ -543,7 +585,7 @@ def scopes_route():
     items, parents = [], parents_of(snap)
     for kind in ("collection", "edition"):
         for key in ranked(q, keys[kind], found)[:limit]:
-            items.append(scope_item(snap, parents, key, found.text_langs))
+            items.append(aliased(scope_item(snap, parents, key, found.text_langs), found, key, q))
     return jsonify({"items": items})
 
 
