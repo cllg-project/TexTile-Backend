@@ -46,6 +46,23 @@ app.config['SQLALCHEMY_DATABASE_URI'] = f'sqlite:///{db_path}'
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
 app.config['SQLALCHEMY_ENGINE_OPTIONS'] = {'connect_args': {'timeout': int(os.environ.get('DATABASE_TIMEOUT', '30'))}}
 
+from sqlalchemy import event
+from sqlalchemy.engine import Engine
+
+
+@event.listens_for(Engine, "connect")
+def sqlite_wal(connection, record):
+    if os.environ.get('DATABASE_WAL', 'true').lower() in ('0', 'false', 'no') or type(connection).__module__ != 'sqlite3':
+        return
+    cursor = connection.cursor()
+    try:
+        cursor.execute('PRAGMA journal_mode=WAL')
+        cursor.execute('PRAGMA synchronous=NORMAL')
+    except Exception:
+        pass
+    finally:
+        cursor.close()
+
 # Importing our customization
 from .search_routes import add_search_routes
 from .prerendering import CustomXSLTransformer, change_document_route, DiskPrerenderedCache
