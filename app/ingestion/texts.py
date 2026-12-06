@@ -1,9 +1,11 @@
 import os
 import re
 import threading
+import time
 import unicodedata
 from collections import Counter, OrderedDict
 from typing import Any, Dict, Iterable, Iterator, List, NamedTuple, Optional, Set, Tuple
+from urllib.parse import urlencode
 
 from dapytains.app.database import Collection, db
 from flask import Blueprint, jsonify, request
@@ -11,7 +13,7 @@ from sqlalchemy import func, select
 
 from ..search_routes import hierarchy
 from ..search_routes.text import fold
-from . import config, counts, indexer, taggers
+from . import config, counts, indexer, taggers, tasks
 from .export import squeeze
 from .models import Corpus, NodeSource, Text
 
@@ -326,25 +328,63 @@ def advance(es, state: dict, body: dict, tests: list, lemma: bool, width: int) -
         state["done"] = True
 
 
-@blueprint.get("/concordance/")
-def concordance_route():
+def concordance_ask() -> tuple:
     q = (request.args.get("q") or "").strip()
     mode = request.args.get("mode", "form")
     mode = mode if mode in MODES else "form"
+    terms = q.split()
+    lemma = mode == "lemma"
+    tests = [term_test(term, lemma) for term in terms]
+    query = {"bool": {"must": [candidates(terms, mode)], "filter": filters()}} if terms else None
+    key = (q, mode, tuple(sorted(values("lang"))), tuple(sorted(values("corpus"))), tuple(sorted(values("scope"))),
+           request.args.get("from", ""), request.args.get("to", ""), generation())
+    return q, mode, lemma, tests, query, key
+
+
+def count_now(name: str, es, q: str, query: dict, tests: list, lemma: bool) -> dict:
+    total, texts, chunks = counts.count_matches(es, {"query": query}, tests, lemma)
+    found = {"q": q, "total": total, "texts": texts, "chunks": chunks, "created": time.time()}
+    tasks.write(name, found)
+    return found
+
+
+@blueprint.get("/concordance/count/")
+def concordance_count_route():
+    q, mode, lemma, tests, query, key = concordance_ask()
+    if query is None:
+        return jsonify({"q": q, "total": 0, "texts": 0, "pending": False})
+    name = tasks.named("count", *key)
+    found = tasks.read(name)
+    if found and found.get("failed"):
+        return jsonify({"message": f"the count is not available: {found['failed']}"}), 503
+    if found:
+        return jsonify({**found, "pending": False})
+    try:
+        es = indexer.client()
+        chunks = es.count(index=config.CHUNKS_INDEX, body={"query": query})["count"]
+        if chunks <= counts.COUNT_LIVE_CHUNKS:
+            with counts.lock_for(name):
+                found = tasks.read(name) or count_now(name, es, q, query, tests, lemma)
+            return jsonify({**found, "pending": False})
+    except Exception as error:
+        return failed(error)
+    tasks.start(name, "count", urlencode(request.args.to_dict(flat=False), doseq=True))
+    return jsonify({"q": q, "pending": True, "chunks": chunks}), 202
+
+
+@blueprint.get("/concordance/")
+def concordance_route():
+    q, mode, lemma, tests, query, ask = concordance_ask()
     width = min(30, max(1, request.args.get("width", 6, type=int)))
     page = max(1, request.args.get("page", 1, type=int))
     size = min(500, max(1, request.args.get("size", request.args.get("limit", 100, type=int), type=int)))
     out = {"q": q, "mode": mode, "width": width, "page": page, "size": size, "total": 0, "texts": 0, "chunks": 0,
            "complete": True, "more": False, "capped": False, "hits": []}
-    terms = q.split()
-    if not terms:
+    if query is None:
         return jsonify(out)
-    lemma = mode == "lemma"
-    tests = [term_test(term, lemma) for term in terms]
     fields = SOURCE + (["annotations"] if lemma else ["passages.ref", "passages.text"])
-    body = {"query": {"bool": {"must": [candidates(terms, mode)], "filter": filters()}}, "_source": fields}
-    key = (q, mode, width, tuple(sorted(values("lang"))), tuple(sorted(values("corpus"))), tuple(sorted(values("scope"))),
-           request.args.get("from", ""), request.args.get("to", ""), generation())
+    body = {"query": query, "_source": fields}
+    key = (width, *ask)
     state = concordance_state(key)
     need = page * size
     try:
@@ -359,6 +399,11 @@ def concordance_route():
         with CONCORDANCE_LOCK:
             CONCORDANCES.pop(key, None)
         return failed(error)
+    counted = tasks.read(tasks.named("count", *ask))
+    if out["complete"] and not out["capped"]:
+        out["counted"] = {"total": out["total"], "texts": out["texts"]}
+    elif counted and not counted.get("failed"):
+        out["counted"] = {"total": counted["total"], "texts": counted["texts"]}
     return jsonify(out)
 
 

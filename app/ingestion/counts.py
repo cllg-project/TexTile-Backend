@@ -5,12 +5,13 @@ import sqlite3
 import threading
 import time
 from collections import Counter
-from typing import Dict, List
+from typing import Callable, Dict, List, Tuple
 
 from . import config, indexer, tasks, texts
 
 LIVE_WORDS = int(os.getenv("STATS_LIVE_WORDS", "3000000"))
 REFRESH = int(os.getenv("STATS_REFRESH_SECONDS", "600"))
+COUNT_LIVE_CHUNKS = int(os.getenv("CONCORDANCE_COUNT_LIVE_CHUNKS", "400"))
 WORD = re.compile(r"\w")
 DIGITS = "0123456789"
 LOCKS: Dict[str, threading.Lock] = {}
@@ -164,3 +165,53 @@ def lookup(name: str, mode: str, q: str, tokens: int) -> dict:
             forms[form] += count
     return {"found": True, "tokens": tokens, "mode": mode, "item": rows[0][1], "n": n, "rank": rank, "per10k": n / tokens * 10000 if tokens else 0,
             "forms": [{"item": form, "n": count} for form, count in forms.most_common(6)]}
+
+
+def counter(tests: List[Callable], lemma: bool) -> Callable[[dict], int]:
+    seen: Dict = {}
+    single = len(tests) == 1
+    test = tests[0]
+
+    if single and not lemma:
+        def count(source: dict) -> int:
+            total = 0
+            for leaf in source.get("passages") or []:
+                for word in texts.TOKEN.findall(leaf.get("text") or ""):
+                    found = seen.get(word)
+                    if found is None:
+                        found = seen[word] = test({"n": texts.norm(word)})
+                    total += found
+            return total
+        return count
+
+    if single:
+        def count(source: dict) -> int:
+            lat, total = texts.latin(source.get("lang")), 0
+            for item in source.get("annotations") or []:
+                if not WORD.search(item.get("form") or ""):
+                    continue
+                key = (item.get("lemma") or "", lat)
+                found = seen.get(key)
+                if found is None:
+                    found = seen[key] = test({"l": texts.lemma_key(key[0], lat), "lat": lat})
+                total += found
+            return total
+        return count
+
+    def count(source: dict) -> int:
+        stream = texts.chunk_stream(source, lemma)
+        return sum(1 for at in range(0, len(stream) - len(tests) + 1) if all(check(stream[at + step]) for step, check in enumerate(tests)))
+    return count
+
+
+def count_matches(es, body: dict, tests: List[Callable], lemma: bool) -> Tuple[int, int, int]:
+    fields = ["text_urn", "lang"] + (["annotations.form", "annotations.lemma"] if lemma else ["passages.text"])
+    count = counter(tests, lemma)
+    total, chunks, seen = 0, 0, set()
+    for hit in texts.scroll(es, {"query": body["query"], "_source": fields}, page=500):
+        chunks += 1
+        found = count(hit["_source"])
+        if found:
+            total += found
+            seen.add(hit["_source"].get("text_urn"))
+    return total, len(seen), chunks

@@ -511,17 +511,22 @@ def title(identifier, title):
 
 @ingest_group.command("task", hidden=True)
 @click.argument("name")
-@click.argument("kind", type=click.Choice(["stats"]))
+@click.argument("kind", type=click.Choice(["stats", "count"]))
 @click.argument("value", required=False, default="")
 def task(name, kind, value):
-    from . import counts, tasks, texts
+    from . import counts, indexer, tasks, texts
 
     started = time.time()
     try:
         with current_app.app_context():
             generation = texts.generation()
             try:
-                counts.compute(name, value, generation)
+                if kind == "stats":
+                    counts.compute(name, value, generation)
+                else:
+                    with current_app.test_request_context("/texts/concordance/count/?" + value):
+                        q, _, lemma, tests, query, _ = texts.concordance_ask()
+                        texts.count_now(name, indexer.client(), q, query, tests, lemma)
             except Exception as error:
                 tasks.write(name, {"name": name, "generation": generation, "created": time.time(),
                                    "failed": f"{type(error).__name__}: {str(error)[:300]}"})
