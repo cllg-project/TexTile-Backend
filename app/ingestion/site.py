@@ -37,7 +37,8 @@ def item(snap, found, parents, key: int) -> dict:
 
 
 def picked(ids: List[str]) -> List[dict]:
-    snap, found = hierarchy.snapshot(), shape()
+    found = shape()
+    snap = found.snap
     parents, out = parents_of(snap), []
     for identifier in ids:
         key = snap.by_identifier.get(identifier)
@@ -47,7 +48,8 @@ def picked(ids: List[str]) -> List[dict]:
 
 
 def biggest(kinds, size: int) -> List[str]:
-    snap, found = hierarchy.snapshot(), shape()
+    found = shape()
+    snap = found.snap
     keys = [key for key, kind in found.kinds.items() if kind in kinds and found.below.get(key) and snap.nodes[key].identifier != config.ROOT_ID]
     keys.sort(key=lambda key: (-len(found.below[key]), snap.nodes[key].title.lower()))
     return [snap.nodes[key].identifier for key in keys[:size]]
@@ -64,7 +66,8 @@ def settings() -> dict:
 
 
 def summary() -> dict:
-    snap, found = hierarchy.snapshot(), shape()
+    found = shape()
+    snap = found.snap
     kinds = Counter(kind for key, kind in found.kinds.items() if found.below.get(key) and snap.nodes[key].identifier != config.ROOT_ID)
     langs = Counter(lang for lang in found.text_langs.values() if lang)
     return {"texts": len(found.text_langs), "authors": kinds["author"], "works": kinds["work"], "languages": len(langs),
@@ -72,7 +75,8 @@ def summary() -> dict:
 
 
 def top_level() -> List[dict]:
-    snap, found = hierarchy.snapshot(), shape()
+    found = shape()
+    snap = found.snap
     root = snap.by_identifier.get(config.ROOT_ID)
     keys = [key for key in snap.children.get(root, []) if key in snap.nodes and not snap.nodes[key].resource and found.below.get(key)]
     keys.sort(key=lambda key: (ORDER.get(found.kinds.get(key), 9), snap.nodes[key].title.lower()))

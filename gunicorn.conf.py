@@ -43,3 +43,19 @@ loglevel = os.getenv("LOG_LEVEL", "info")
 accesslog = "-"
 errorlog = "-"
 capture_output = True
+
+
+def post_worker_init(worker):
+    import threading
+
+    def warm():
+        try:
+            from app import app
+            from app.search_routes import hierarchy
+
+            with app.app_context():
+                hierarchy.snapshot()
+        except Exception:
+            worker.log.warning("could not load the catalogue at start", exc_info=True)
+
+    threading.Thread(target=warm, daemon=True).start()

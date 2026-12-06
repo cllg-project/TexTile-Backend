@@ -111,6 +111,73 @@ def ttl_cache(seconds: float):
     return decorator
 
 
+class Versioned:
+    def __init__(self, build: Callable, stamp: Callable, seconds: float):
+        self.build, self.stamp, self.seconds = build, stamp, seconds
+        self.value, self.mark, self.checked = None, None, 0.0
+        self.lock, self.first = threading.Lock(), threading.Lock()
+        self.running = False
+
+    def get(self):
+        if self.value is None:
+            with self.first:
+                if self.value is None:
+                    mark = self.stamp()
+                    value = self.build()
+                    self.value, self.mark, self.checked = value, mark, time.monotonic()
+            return self.value
+        with self.lock:
+            due = not self.running and time.monotonic() - self.checked > self.seconds
+            if due:
+                self.checked = time.monotonic()
+        if due:
+            mark = self.stamp()
+            if mark != self.mark:
+                with self.lock:
+                    if self.running:
+                        return self.value
+                    self.running = True
+                self.refresh(mark)
+        return self.value
+
+    def refresh(self, mark) -> None:
+        from flask import current_app, has_app_context
+        app = current_app._get_current_object() if has_app_context() else None
+
+        def run():
+            try:
+                if app is None:
+                    value = self.build()
+                else:
+                    with app.app_context():
+                        value = self.build()
+                self.value, self.mark = value, mark
+            except Exception:
+                log.warning("could not rebuild a cached value", exc_info=True)
+            finally:
+                self.running = False
+        threading.Thread(target=run, daemon=True).start()
+
+    def cache_clear(self) -> None:
+        with self.first:
+            self.value, self.mark, self.checked = None, None, 0.0
+
+
+def versioned(seconds: float, stamp: Callable):
+    def decorator(func):
+        holder = Versioned(func, stamp, seconds)
+
+        @functools.wraps(func)
+        def wrapper():
+            return holder.get()
+
+        wrapper.cache_clear = holder.cache_clear
+        wrapper.holder = holder
+        _registry.append(wrapper)
+        return wrapper
+    return decorator
+
+
 def clear_memory_caches() -> None:
     for func in _registry:
         func.cache_clear()

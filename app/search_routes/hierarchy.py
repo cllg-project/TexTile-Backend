@@ -8,11 +8,12 @@ HIERARCHY_CACHE_SECONDS (default 60) per worker, so a catalog ingested by the CL
 within that time.
 """
 import os
-from typing import Dict, List, NamedTuple, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Set, Tuple
 
 from dapytains.app.database import Collection, db, parent_child_association
+from sqlalchemy import func, select, text
 
-from ..cache import ttl_cache
+from ..cache import versioned
 from .text import fold
 
 HIERARCHY_CACHE_SECONDS = float(os.getenv("HIERARCHY_CACHE_SECONDS", "60"))
@@ -36,8 +37,55 @@ class Snapshot(NamedTuple):
     has_parent: Set[int]
 
 
-@ttl_cache(HIERARCHY_CACHE_SECONDS)
+class Built(NamedTuple):
+    snap: Snapshot
+    derived: Dict[str, Any]
+
+
+DERIVED: Dict[str, Tuple[Callable, Optional[Callable]]] = {}
+
+
+def derive(name: str, build: Callable, stamp: Optional[Callable] = None) -> None:
+    DERIVED[name] = (build, stamp)
+
+
+def stamp() -> tuple:
+    rows = db.session.execute(text(
+        "SELECT count(id), max(id), sum(length(title)), sum(length(description)), sum(length(dublin_core)), "
+        f"sum(length(extensions)) FROM {Collection.__tablename__}")).first()
+    links = db.session.execute(select(
+        func.count(), func.sum(parent_child_association.c.parent_id * 7919 + parent_child_association.c.child_id))
+        .select_from(parent_child_association)).first()
+    found = [guarded(extra) for _, extra in DERIVED.values() if extra]
+    return (tuple(rows), tuple(links), *(None if isinstance(value, Exception) else value for value in found))
+
+
+def guarded(make: Callable, *args):
+    try:
+        return make(*args)
+    except Exception as error:
+        return error
+
+
+@versioned(HIERARCHY_CACHE_SECONDS, stamp)
+def built() -> Built:
+    snap = build()
+    return Built(snap, {name: guarded(make, snap) for name, (make, _) in DERIVED.items()})
+
+
 def snapshot() -> Snapshot:
+    return built().snap
+
+
+def derived(name: str):
+    found = built()
+    value = found.derived.get(name)
+    if value is None or isinstance(value, Exception):
+        value = found.derived[name] = DERIVED[name][0](found.snap)
+    return value
+
+
+def build() -> Snapshot:
     children: Dict[int, List[int]] = {}
     has_parent: Set[int] = set()
     for parent_id, child_id in db.session.query(
