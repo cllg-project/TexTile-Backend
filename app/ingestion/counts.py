@@ -1,3 +1,4 @@
+import gzip
 import json
 import os
 import re
@@ -5,13 +6,19 @@ import sqlite3
 import threading
 import time
 from collections import Counter
-from typing import Callable, Dict, List, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
+
+from dapytains.app.database import db
+from sqlalchemy import select
 
 from . import config, indexer, tasks, texts
+from .models import Corpus, Text
 
 LIVE_WORDS = int(os.getenv("STATS_LIVE_WORDS", "3000000"))
 REFRESH = int(os.getenv("STATS_REFRESH_SECONDS", "600"))
 COUNT_LIVE_CHUNKS = int(os.getenv("CONCORDANCE_COUNT_LIVE_CHUNKS", "400"))
+CENSUS_LIVE = 40
+CENSUS_CHECK = 60
 WORD = re.compile(r"\w")
 DIGITS = "0123456789"
 LOCKS: Dict[str, threading.Lock] = {}
@@ -215,3 +222,78 @@ def count_matches(es, body: dict, tests: List[Callable], lemma: bool) -> Tuple[i
             total += found
             seen.add(hit["_source"].get("text_urn"))
     return total, len(seen), chunks
+
+
+def census_rows() -> List[tuple]:
+    return db.session.execute(select(Text.identifier, Text.derived, Text.corpus_id).where(Text.state.isnot(None))).all()
+
+
+def count_file(path: str) -> Optional[int]:
+    total = 0
+    try:
+        with gzip.open(path, "rt", encoding="utf-8") as handle:
+            for line in handle:
+                for leaf in json.loads(line).get("passages") or []:
+                    total += len(texts.TOKEN.findall(leaf.get("text") or ""))
+    except (OSError, ValueError, EOFError):
+        return None
+    return total
+
+
+def update_census(rows: Optional[List[tuple]] = None) -> int:
+    from .pipeline import docs_path
+
+    rows = census_rows() if rows is None else rows
+    known = (tasks.read("census") or {}).get("texts") or {}
+    corpora = {corpus.id: corpus for corpus in Corpus.query.all()}
+    out, done = {}, 0
+    for identifier, derived, corpus_id in rows:
+        item = known.get(identifier)
+        if item and item[0] == derived:
+            out[identifier] = item
+            continue
+        corpus = corpora.get(corpus_id)
+        out[identifier] = [derived, (count_file(docs_path(corpus, identifier)) or 0) if corpus is not None and derived else 0]
+        done += 1
+        if done % 500 == 0:
+            tasks.write("census", {"texts": {**known, **out}, "updated": time.time()})
+    tasks.write("census", {"texts": out, "updated": time.time()})
+    return done
+
+
+CENSUS = {"mtime": None, "texts": {}, "stamps": {}, "checked": 0.0, "started": 0.0}
+
+
+def census() -> Dict[str, int]:
+    try:
+        mtime = os.stat(tasks.path("census", "json")).st_mtime
+    except OSError:
+        mtime = None
+    if mtime != CENSUS["mtime"]:
+        found = (tasks.read("census") or {}).get("texts") or {}
+        CENSUS.update(mtime=mtime, texts={urn: item[1] for urn, item in found.items()}, stamps={urn: item[0] for urn, item in found.items()})
+    now = time.monotonic()
+    if now - CENSUS["checked"] > CENSUS_CHECK:
+        CENSUS["checked"] = now
+        rows = census_rows()
+        live = {row[0] for row in rows}
+        missing = [row for row in rows if CENSUS["stamps"].get(row[0], "?") != row[1]]
+        if missing or len(live) != len(CENSUS["stamps"]):
+            if len(missing) <= CENSUS_LIVE:
+                update_census(rows)
+                CENSUS["mtime"] = None
+                return census()
+            if now - CENSUS["started"] > 600 or not CENSUS["started"]:
+                CENSUS["started"] = now
+                tasks.start("census", "census")
+    return CENSUS["texts"]
+
+
+def tokens_of(urns, found: Dict[str, int]) -> Optional[int]:
+    total = 0
+    for urn in urns:
+        n = found.get(urn)
+        if n is None:
+            return None
+        total += n
+    return total

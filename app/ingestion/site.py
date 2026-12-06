@@ -6,7 +6,7 @@ from dapytains.app.database import db
 from flask import Blueprint, jsonify, request
 
 from ..search_routes import hierarchy
-from . import changes, config
+from . import changes, config, counts
 from .models import Corpus, SiteEntry
 from .routes import admin, message
 from .texts import ORDER, parents_of, path_of, shape
@@ -71,7 +71,8 @@ def summary() -> dict:
     kinds = Counter(kind for key, kind in found.kinds.items() if found.below.get(key) and snap.nodes[key].identifier != config.ROOT_ID)
     langs = Counter(lang for lang in found.text_langs.values() if lang)
     return {"texts": len(found.text_langs), "authors": kinds["author"], "works": kinds["work"], "languages": len(langs),
-            "corpora": Corpus.query.count(), "langs": [{"id": lang, "texts": count} for lang, count in langs.most_common()]}
+            "corpora": Corpus.query.count(), "tokens": counts.tokens_of(found.text_langs, counts.census()),
+            "langs": [{"id": lang, "texts": count} for lang, count in langs.most_common()]}
 
 
 def top_level() -> List[dict]:
@@ -132,11 +133,14 @@ def clean_news(items) -> List[dict]:
 
 @blueprint.get("/home")
 def home_route():
-    found = settings()
-    return jsonify({
-        "summary": summary(), "featured": picked(found["featured"]), "quick": picked(found["quick"]), "sections": found["sections"],
+    found, total = settings(), summary()
+    response = jsonify({
+        "summary": total, "featured": picked(found["featured"]), "quick": picked(found["quick"]), "sections": found["sections"],
         "collections": top_level(), "news": published()[:4],
     })
+    if total["tokens"] is None:
+        response.headers["Cache-Control"] = "no-cache"
+    return response
 
 
 @blueprint.get("/home/edit")

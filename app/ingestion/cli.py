@@ -511,7 +511,7 @@ def title(identifier, title):
 
 @ingest_group.command("task", hidden=True)
 @click.argument("name")
-@click.argument("kind", type=click.Choice(["stats", "count"]))
+@click.argument("kind", type=click.Choice(["stats", "census", "count"]))
 @click.argument("value", required=False, default="")
 def task(name, kind, value):
     from . import counts, indexer, tasks, texts
@@ -523,13 +523,16 @@ def task(name, kind, value):
             try:
                 if kind == "stats":
                     counts.compute(name, value, generation)
+                elif kind == "census":
+                    click.echo(f"{counts.update_census()} texts counted")
                 else:
                     with current_app.test_request_context("/texts/concordance/count/?" + value):
                         q, _, lemma, tests, query, _ = texts.concordance_ask()
                         texts.count_now(name, indexer.client(), q, query, tests, lemma)
             except Exception as error:
-                tasks.write(name, {"name": name, "generation": generation, "created": time.time(),
-                                   "failed": f"{type(error).__name__}: {str(error)[:300]}"})
+                if kind != "census":
+                    tasks.write(name, {"name": name, "generation": generation, "created": time.time(),
+                                       "failed": f"{type(error).__name__}: {str(error)[:300]}"})
                 raise
     finally:
         tasks.release(name)

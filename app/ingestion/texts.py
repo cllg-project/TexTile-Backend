@@ -692,6 +692,20 @@ def parent_items(snap, found: Shape, parents: Dict[int, List[int]], key: int) ->
     return sorted(out, key=lambda item: (len(item["path"]), fold(item["label"])))
 
 
+def unsure(response, waiting: bool):
+    if waiting:
+        response.headers["Cache-Control"] = "no-cache"
+    return response
+
+
+def edition_items(found: Shape, key: int, sizes: Dict[str, int], limit: int = 20) -> List[dict]:
+    snap = found.snap
+    keys = [snap.by_identifier[urn] for urn in found.below.get(key, ()) if urn in snap.by_identifier]
+    keys.sort(key=lambda item: (fold(snap.nodes[item].title), snap.nodes[item].identifier))
+    return [{"id": snap.nodes[item].identifier, "label": snap.nodes[item].title, "lang": found.text_langs.get(snap.nodes[item].identifier) or "",
+             "tokens": sizes.get(snap.nodes[item].identifier)} for item in keys[:limit]]
+
+
 @blueprint.get("/browse/")
 def browse_route():
     identifier = (request.args.get("id") or "").strip() or config.ROOT_ID
@@ -702,18 +716,23 @@ def browse_route():
     if key is None or snap.nodes[key].resource:
         return jsonify({"message": "unknown collection"}), 404
     node = snap.nodes[key]
+    sizes = counts.census()
     kids = [child for child in snap.children.get(key, []) if child in snap.nodes and found.below.get(child)]
     kids.sort(key=lambda child: (ORDER.get(found.kinds.get(child), 9), fold(snap.nodes[child].title)))
     children = []
     for child in kids[start:start + limit]:
         other = snap.nodes[child]
-        item = {"id": other.identifier, "label": other.title, "kind": found.kinds.get(child, "collection")}
+        item = {"id": other.identifier, "label": other.title, "kind": found.kinds.get(child, "collection"),
+                "tokens": counts.tokens_of(found.below[child], sizes)}
         if other.resource:
             item["lang"] = found.text_langs.get(other.identifier) or ""
         else:
             item["count"] = len(found.below[child])
+            item["langs"] = [lang for lang, _ in found.langs.get(child, Counter()).most_common() if lang]
             if item["count"] == 1:
                 item["text"] = next(iter(found.below[child]))
+            if item["kind"] == "work":
+                item["editions"] = edition_items(found, child, sizes)
         children.append(item)
     kinds = Counter(found.kinds.get(child, "collection") for child in kids)
     path = [] if identifier == config.ROOT_ID else ancestors(identifier)
@@ -721,13 +740,15 @@ def browse_route():
         item["kind"] = found.kinds.get(snap.by_identifier.get(item["id"]), "collection")
     row = Collection.query.filter_by(identifier=identifier).first()
     langs = [{"id": lang, "texts": count} for lang, count in found.langs.get(key, Counter()).most_common() if lang]
-    return jsonify({
+    total = counts.tokens_of(found.below.get(key, ()), sizes)
+    return unsure(jsonify({
         "id": node.identifier, "label": node.title, "kind": "root" if identifier == config.ROOT_ID else found.kinds.get(key, "collection"),
         "description": node.description or "", "count": len(found.below.get(key, ())), "langs": langs,
+        "tokens": total,
         "meta": dublin(row), "path": path, "parents": parent_items(snap, found, parents_of(snap), key), "alts": found.alts.get(key, []),
         "children": children, "kinds": dict(kinds), "total": len(kids), "start": start, "limit": limit,
         "more": start + limit < len(kids),
-    })
+    }), total is None)
 
 
 @blueprint.get("/authors/")
