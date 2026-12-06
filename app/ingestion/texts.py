@@ -11,7 +11,7 @@ from sqlalchemy import func, select
 
 from ..search_routes import hierarchy
 from ..search_routes.text import fold
-from . import config, indexer, taggers
+from . import config, counts, indexer, taggers
 from .export import squeeze
 from .models import Corpus, NodeSource, Text
 
@@ -851,9 +851,9 @@ def read_route():
     })
 
 
-STATS: "OrderedDict[tuple, dict]" = OrderedDict()
 TOP = 50
 SPLIT = 30
+SPREAD_MAX_CHUNKS = int(os.getenv("STATS_SPREAD_MAX_CHUNKS", "3000"))
 
 
 def generation() -> str:
@@ -866,53 +866,6 @@ def scope_filter(scope: str) -> List[dict]:
     return [] if texts is None else [{"terms": {"text_urn": sorted(texts)}}]
 
 
-def counted(scope: str) -> dict:
-    key = (scope, generation())
-    if key in STATS:
-        STATS.move_to_end(key)
-        return STATS[key]
-    forms, spelled, lemmas, named, lemma_forms = Counter(), {}, Counter(), {}, {}
-    tokens = chunks = tagged = 0
-    texts = set()
-    body = {"query": {"bool": {"filter": scope_filter(scope)}}, "_source": ["text_urn", "lang", "passages.text", "annotations.form", "annotations.lemma"]}
-    for hit in scroll(indexer.client(), body, page=200):
-        source = hit["_source"]
-        chunks += 1
-        texts.add(source.get("text_urn"))
-        for leaf in source.get("passages") or []:
-            for match in TOKEN.finditer(leaf.get("text") or ""):
-                word = match.group(0)
-                name = norm(word)
-                forms[name] += 1
-                spelled.setdefault(name, Counter())[word] += 1
-                tokens += 1
-        notes = [item for item in source.get("annotations") or [] if re.search(r"\w", item.get("form") or "")]
-        tagged += 1 if notes else 0
-        lat = latin(source.get("lang"))
-        for item in notes:
-            lemma = item.get("lemma") or item["form"]
-            name = lemma_key(lemma, lat)
-            lemmas[name] += 1
-            named.setdefault(name, Counter())[lemma] += 1
-            lemma_forms.setdefault(name, Counter())[item["form"]] += 1
-    found = {"forms": forms, "spelled": spelled, "lemmas": lemmas, "named": named, "lemma_forms": lemma_forms,
-             "tokens": tokens, "chunks": chunks, "tagged": tagged, "texts": len(texts)}
-    STATS[key] = found
-    while len(STATS) > 24:
-        STATS.popitem(last=False)
-    return found
-
-
-def top(counter: Counter, names: Dict[str, Counter], size: int, forms: Optional[Dict[str, Counter]] = None) -> List[dict]:
-    out = []
-    for name, n in counter.most_common(size):
-        item = {"item": names[name].most_common(1)[0][0], "n": n}
-        if forms is not None:
-            item["forms"] = [{"item": form, "n": count} for form, count in forms.get(name, Counter()).most_common(6)]
-        out.append(item)
-    return out
-
-
 def split_of(scope: str, source: dict, parents: List[str]) -> tuple:
     if scope.startswith("collection:") or not scope:
         return source.get("text_urn"), source.get("text_title") or source.get("text_urn")
@@ -922,32 +875,27 @@ def split_of(scope: str, source: dict, parents: List[str]) -> tuple:
     return f"chunk:{chunk.get('index') or 0}", f"{chunk.get('start')}–{chunk.get('end')}"
 
 
-def lemma_names(counter: Counter, q: str) -> List[str]:
-    if norm(q) in counter:
-        return [norm(q)]
-    folded = lemma_key(q, True)
-    if folded[-1:].isdigit():
-        return [folded] if folded in counter else []
-    return sorted((name for name in counter if name.rstrip("0123456789") == folded), key=lambda name: -counter[name])
-
-
 def spread(scope: str, mode: str, wanted: str) -> List[tuple]:
     lemma = mode == "lemma"
     test = term_test(wanted, lemma)
     counts: "OrderedDict[str, list]" = OrderedDict()
     single = scope.startswith("work:") or scope.startswith("edition:") or scope.startswith("text:")
+    es = indexer.client()
+    query = {"bool": {"must": [candidates([norm(wanted)], "lemma" if lemma else "form")], "filter": scope_filter(scope)}}
+    if not single and es.count(index=config.CHUNKS_INDEX, body={"query": query})["count"] > SPREAD_MAX_CHUNKS:
+        return []
     if single:
         body = {"query": {"bool": {"filter": scope_filter(scope)}},
                 "_source": ["text_urn", "passages.parent_refs", "chunk.index", "chunk.start", "chunk.end"]}
-        for hit in scroll(indexer.client(), body, page=200):
+        for hit in scroll(es, body, page=200):
             source = hit["_source"]
             for leaf in source.get("passages") or []:
                 key, label = split_of(scope, source, leaf.get("parent_refs") or [])
                 counts.setdefault(key, [label, 0])
     fields = ["text_urn", "text_title", "lang", "chunk.index", "chunk.start", "chunk.end"] + (
         ["annotations", "passages.ref", "passages.parent_refs"] if lemma else ["passages.parent_refs", "passages.text"])
-    body = {"query": {"bool": {"must": [candidates([norm(wanted)], "lemma" if lemma else "form")], "filter": scope_filter(scope)}}, "_source": fields}
-    for hit in scroll(indexer.client(), body, page=200):
+    seen: Dict = {}
+    for hit in scroll(es, {"query": query, "_source": fields}, page=200):
         source = hit["_source"]
         if lemma:
             lat = latin(source.get("lang"))
@@ -958,7 +906,12 @@ def spread(scope: str, mode: str, wanted: str) -> List[tuple]:
                     counts.setdefault(key, [label, 0])[1] += 1
             continue
         for leaf in source.get("passages") or []:
-            hits = sum(1 for match in TOKEN.finditer(leaf.get("text") or "") if test({"n": norm(match.group(0))}))
+            hits = 0
+            for word in TOKEN.findall(leaf.get("text") or ""):
+                found = seen.get(word)
+                if found is None:
+                    found = seen[word] = test({"n": norm(word)})
+                hits += found
             if hits:
                 key, label = split_of(scope, source, leaf.get("parent_refs") or [])
                 counts.setdefault(key, [label, 0])[1] += hits
@@ -980,29 +933,21 @@ def stats_route():
     mode = "lemma" if request.args.get("mode") == "lemma" else "token"
     q = (request.args.get("q") or "").strip()
     try:
-        found = counted(scope)
+        found = counts.stats(scope)
+        if found.get("pending"):
+            return jsonify({"scope": scope, "pending": True, "words": found.get("words") or 0}), 202
+        if found.get("failed"):
+            return jsonify({"message": f"the statistics are not available: {found['failed']}"}), 503
         out = {
-            "scope": scope, "tokens": found["tokens"], "forms": len(found["forms"]), "lemmas": len(found["lemmas"]),
+            "scope": scope, "tokens": found["tokens"], "forms": found["forms"], "lemmas": found["lemmas"],
             "chunks": found["chunks"], "texts": found["texts"], "lemmatised": round(found["tagged"] / found["chunks"], 3) if found["chunks"] else 0,
-            "lemmaTop": top(found["lemmas"], found["named"], TOP, found["lemma_forms"]),
-            "tokenTop": top(found["forms"], found["spelled"], TOP),
+            "lemmaTop": found["lemmaTop"], "tokenTop": found["tokenTop"], "stale": bool(found.get("stale")),
         }
         if q:
-            counter = found["lemmas"] if mode == "lemma" else found["forms"]
-            keys = lemma_names(counter, q) if mode == "lemma" else [norm(q)] if norm(q) in counter else []
-            name = keys[0] if keys else norm(q)
-            n = sum(counter[key] for key in keys)
-            look = {"found": n > 0, "tokens": found["tokens"], "mode": mode}
-            if n:
-                rank = 1 + sum(1 for value in counter.values() if value > n)
-                names = found["named"] if mode == "lemma" else found["spelled"]
-                forms = sum((found["lemma_forms"].get(key, Counter()) for key in keys), Counter()) if mode == "lemma" else Counter()
+            look = counts.lookup(found["name"], mode, q, found["tokens"])
+            if look["found"]:
                 rows = spread(scope, mode, q)
-                look.update({
-                    "item": names[name].most_common(1)[0][0], "n": n, "rank": rank, "per10k": n / found["tokens"] * 10000,
-                    "forms": [{"item": form, "n": count} for form, count in forms.most_common(6)],
-                    "dist": [row[2] for row in rows], "sections": [{"key": row[0], "label": row[1], "short": row[1]} for row in rows],
-                })
+                look.update({"dist": [row[2] for row in rows], "sections": [{"key": row[0], "label": row[1], "short": row[1]} for row in rows]})
             out["lookup"] = look
     except Exception as error:
         return failed(error)

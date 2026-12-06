@@ -509,5 +509,40 @@ def title(identifier, title):
         click.echo("run flask ingest index to refresh the search")
 
 
+@ingest_group.command("task", hidden=True)
+@click.argument("name")
+@click.argument("kind", type=click.Choice(["stats"]))
+@click.argument("value", required=False, default="")
+def task(name, kind, value):
+    from . import counts, tasks, texts
+
+    started = time.time()
+    try:
+        with current_app.app_context():
+            generation = texts.generation()
+            try:
+                counts.compute(name, value, generation)
+            except Exception as error:
+                tasks.write(name, {"name": name, "generation": generation, "created": time.time(),
+                                   "failed": f"{type(error).__name__}: {str(error)[:300]}"})
+                raise
+    finally:
+        tasks.release(name)
+        click.echo(f"{kind} done in {round(time.time() - started, 1)} s")
+
+
+@ingest_group.command("stats")
+@click.argument("scope", required=False, default="")
+def stats(scope):
+    """Count the forms and lemmas of a scope now, all texts when no scope"""
+    from . import counts, texts
+
+    started = time.time()
+    with current_app.app_context():
+        found = counts.compute(counts.stats_name(scope), scope, texts.generation())
+    click.echo(f"{found['tokens']} tokens, {found['forms']} forms, {found['lemmas']} lemmas in {found['texts']} texts, "
+               f"{round(time.time() - started, 1)} s")
+
+
 def register(app) -> None:
     app.cli.add_command(ingest_group)

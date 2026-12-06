@@ -1,0 +1,166 @@
+import json
+import os
+import re
+import sqlite3
+import threading
+import time
+from collections import Counter
+from typing import Dict, List
+
+from . import config, indexer, tasks, texts
+
+LIVE_WORDS = int(os.getenv("STATS_LIVE_WORDS", "3000000"))
+REFRESH = int(os.getenv("STATS_REFRESH_SECONDS", "600"))
+WORD = re.compile(r"\w")
+DIGITS = "0123456789"
+LOCKS: Dict[str, threading.Lock] = {}
+GUARD = threading.Lock()
+
+
+def lock_for(name: str) -> threading.Lock:
+    with GUARD:
+        if len(LOCKS) > 2000:
+            LOCKS.clear()
+        return LOCKS.setdefault(name, threading.Lock())
+
+
+def scope_size(scope: str) -> int:
+    found = indexer.client().search(index=config.CHUNKS_INDEX, body={
+        "size": 0, "query": {"bool": {"filter": texts.scope_filter(scope)}}, "aggs": {"words": {"sum": {"field": "words"}}}})
+    return int(found["aggregations"]["words"]["value"] or 0)
+
+
+def tally(scope: str) -> dict:
+    raw, pairs = Counter(), Counter()
+    chunks = tagged = 0
+    seen = set()
+    body = {"query": {"bool": {"filter": texts.scope_filter(scope)}},
+            "_source": ["text_urn", "lang", "passages.text", "annotations.form", "annotations.lemma"]}
+    for hit in texts.scroll(indexer.client(), body, page=200):
+        source = hit["_source"]
+        chunks += 1
+        seen.add(source.get("text_urn"))
+        for leaf in source.get("passages") or []:
+            raw.update(texts.TOKEN.findall(leaf.get("text") or ""))
+        notes = [item for item in source.get("annotations") or [] if WORD.search(item.get("form") or "")]
+        if notes:
+            tagged += 1
+            lat = texts.latin(source.get("lang"))
+            pairs.update((item.get("lemma") or item["form"], item["form"], lat) for item in notes)
+    forms, spelled = Counter(), {}
+    for word, n in raw.items():
+        name = texts.norm(word)
+        forms[name] += n
+        if n > spelled.get(name, (0, ""))[0]:
+            spelled[name] = (n, word)
+    lemmas, named, lemma_forms, keys = Counter(), {}, {}, {}
+    for (lemma, form, lat), n in pairs.items():
+        key = keys.get((lemma, lat))
+        if key is None:
+            key = keys[(lemma, lat)] = texts.lemma_key(lemma, lat)
+        lemmas[key] += n
+        named.setdefault(key, Counter())[lemma] += n
+        lemma_forms.setdefault(key, Counter())[form] += n
+    return {"forms": forms, "spelled": spelled, "lemmas": lemmas, "named": named, "lemma_forms": lemma_forms,
+            "chunks": chunks, "tagged": tagged, "texts": len(seen)}
+
+
+def save(name: str, scope: str, generation: str, data: dict) -> dict:
+    forms, spelled, lemmas, named, lemma_forms = (data[key] for key in ("forms", "spelled", "lemmas", "named", "lemma_forms"))
+    os.makedirs(tasks.folder(), exist_ok=True)
+    temporary = tasks.path(name, f"{os.getpid()}.{threading.get_ident()}.db.tmp")
+    con = sqlite3.connect(temporary)
+    try:
+        con.execute("PRAGMA journal_mode=OFF")
+        con.execute("PRAGMA synchronous=OFF")
+        con.execute("CREATE TABLE forms (name TEXT PRIMARY KEY, n INTEGER NOT NULL, item TEXT NOT NULL)")
+        con.execute("CREATE TABLE lemmas (name TEXT PRIMARY KEY, base TEXT NOT NULL, n INTEGER NOT NULL, item TEXT NOT NULL, forms TEXT NOT NULL)")
+        con.executemany("INSERT INTO forms VALUES (?, ?, ?)", ((key, n, spelled[key][1]) for key, n in forms.items()))
+        con.executemany("INSERT INTO lemmas VALUES (?, ?, ?, ?, ?)", (
+            (key, key.rstrip(DIGITS), n, named[key].most_common(1)[0][0], json.dumps(lemma_forms[key].most_common(12), ensure_ascii=False))
+            for key, n in lemmas.items()))
+        con.execute("CREATE INDEX forms_n ON forms (n)")
+        con.execute("CREATE INDEX lemmas_n ON lemmas (n)")
+        con.execute("CREATE INDEX lemmas_base ON lemmas (base)")
+        con.commit()
+    finally:
+        con.close()
+    os.replace(temporary, tasks.path(name, "db"))
+    summary = {
+        "name": name, "scope": scope, "generation": generation, "created": time.time(),
+        "tokens": sum(forms.values()), "forms": len(forms), "lemmas": len(lemmas),
+        "chunks": data["chunks"], "texts": data["texts"], "tagged": data["tagged"],
+        "lemmaTop": [{"item": named[key].most_common(1)[0][0], "n": n,
+                      "forms": [{"item": form, "n": count} for form, count in lemma_forms[key].most_common(6)]}
+                     for key, n in lemmas.most_common(texts.TOP)],
+        "tokenTop": [{"item": spelled[key][1], "n": n} for key, n in forms.most_common(texts.TOP)],
+    }
+    tasks.write(name, summary)
+    return summary
+
+
+def compute(name: str, scope: str, generation: str) -> dict:
+    return save(name, scope, generation, tally(scope))
+
+
+def stats_name(scope: str) -> str:
+    return tasks.named("stats", config.CHUNKS_INDEX, scope)
+
+
+def stats(scope: str) -> dict:
+    name, generation = stats_name(scope), texts.generation()
+    found = tasks.read(name)
+    if found and found.get("failed") and found.get("generation") != generation:
+        found = None
+    if found and found.get("generation") == generation:
+        return found
+    words = scope_size(scope)
+    if words <= LIVE_WORDS:
+        with lock_for(name):
+            found = tasks.read(name)
+            if found and found.get("generation") == generation and not found.get("failed"):
+                return found
+            return compute(name, scope, generation)
+    if not found or time.time() - (found.get("created") or 0) > REFRESH:
+        tasks.start(name, "stats", scope)
+    if found and not found.get("failed"):
+        return {**found, "stale": True}
+    return {"pending": True, "scope": scope, "words": words}
+
+
+def connect(name: str) -> sqlite3.Connection:
+    return sqlite3.connect(f"file:{tasks.path(name, 'db')}?mode=ro", uri=True)
+
+
+def lemma_keys(con: sqlite3.Connection, q: str) -> List[str]:
+    wanted = texts.norm(q)
+    if con.execute("SELECT 1 FROM lemmas WHERE name = ?", (wanted,)).fetchone():
+        return [wanted]
+    folded = texts.lemma_key(q, True)
+    if folded[-1:].isdigit():
+        return [folded] if con.execute("SELECT 1 FROM lemmas WHERE name = ?", (folded,)).fetchone() else []
+    return [row[0] for row in con.execute("SELECT name FROM lemmas WHERE base = ? ORDER BY n DESC, rowid", (folded,))]
+
+
+def lookup(name: str, mode: str, q: str, tokens: int) -> dict:
+    lemma = mode == "lemma"
+    table = "lemmas" if lemma else "forms"
+    con = connect(name)
+    try:
+        if lemma:
+            keys = lemma_keys(con, q)
+        else:
+            keys = [texts.norm(q)] if con.execute("SELECT 1 FROM forms WHERE name = ?", (texts.norm(q),)).fetchone() else []
+        if not keys:
+            return {"found": False, "tokens": tokens, "mode": mode}
+        rows = [con.execute(f"SELECT n, item{', forms' if lemma else ''} FROM {table} WHERE name = ?", (key,)).fetchone() for key in keys]
+        n = sum(row[0] for row in rows)
+        rank = 1 + con.execute(f"SELECT count(*) FROM {table} WHERE n > ?", (n,)).fetchone()[0]
+    finally:
+        con.close()
+    forms = Counter()
+    for row in rows if lemma else []:
+        for form, count in json.loads(row[2]):
+            forms[form] += count
+    return {"found": True, "tokens": tokens, "mode": mode, "item": rows[0][1], "n": n, "rank": rank, "per10k": n / tokens * 10000 if tokens else 0,
+            "forms": [{"item": form, "n": count} for form, count in forms.most_common(6)]}
