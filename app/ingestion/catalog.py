@@ -133,6 +133,25 @@ def owners(identifiers: Iterable[str], corpus: Corpus) -> Dict[str, str]:
     return found
 
 
+def root_owner(corpus: Corpus, root: str) -> Optional[str]:
+    if not root or root == config.ROOT_ID:
+        return None
+    other = Corpus.query.filter(Corpus.root == root, Corpus.id != corpus.id).order_by(Corpus.id).first()
+    if other is not None:
+        return other.name
+    return db.session.scalar(
+        select(Corpus.name).join(NodeSource, NodeSource.corpus_id == Corpus.id)
+        .join(Collection, Collection.id == NodeSource.collection_id)
+        .where(Collection.identifier == root, Corpus.id != corpus.id).order_by(Corpus.id).limit(1))
+
+
+def check_root(corpus: Corpus, parsed: Parsed) -> None:
+    owner = root_owner(corpus, parsed.root)
+    if owner:
+        raise CatalogError(f"the catalog root {parsed.root} is already used by corpus {owner}, "
+                           f"give this catalog its own root id")
+
+
 def included_nodes(parsed: Parsed, texts: Set[str]) -> List[str]:
     parents: Dict[str, Set[str]] = {}
     for parent, child in parsed.links:

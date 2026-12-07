@@ -481,6 +481,7 @@ def lemmatise(corpus: Optional[Corpus], tracker: Tracker, report: dict, index: b
 def read_catalog(corpus: Corpus, folder: str, report: dict) -> catalog.Parsed:
     path = os.path.join(folder, corpus.catalog) if corpus.catalog else catalog.generate(folder, corpus.name)
     parsed = catalog.read(path)
+    catalog.check_root(corpus, parsed)
     report["unlisted"] = [os.path.relpath(path, folder) for path in catalog.unlisted(parsed)]
     if corpus.only:
         parsed.keep_texts(lambda obj: bool(obj.filepath) and fnmatch.fnmatch(os.path.relpath(obj.filepath, folder), corpus.only))

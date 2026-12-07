@@ -318,11 +318,15 @@ def test_removing_a_corpus_keeps_what_another_one_still_needs(ingest):
     assert not os.path.exists(ingest.tmp / "ingest" / "tei" / "b")
 
 
-def test_the_same_root_id_in_two_corpora_is_reported(ingest):
+def test_the_same_root_id_in_two_corpora_is_refused(ingest):
+    from app.ingestion import catalog
+
     add(ingest, "a", make_corpus(ingest.tmp / "a"))
     add(ingest, "b", make_corpus(ingest.tmp / "b", suffix="b-grc1", works=("w3",)))
     run("a")
-    assert run("b")["catalog"]["root_shared_with"] == ["a"]
+    with pytest.raises(catalog.CatalogError, match="already used by corpus a"):
+        run("b")
+    assert collection(f"{AUTHOR}.w3") is None
 
 
 # ---- adaptation ---------------------------------------------------------------
