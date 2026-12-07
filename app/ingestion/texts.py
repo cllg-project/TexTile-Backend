@@ -452,6 +452,7 @@ TYPES = {"author": "author", "auteur": "author", "person": "author", "personne":
 ORDER = {"corpus": 0, "collection": 1, "group": 2, "author": 3, "work": 4, "text": 5}
 ALT_TERMS = {"alternative", "title", "altname", "altlabel", "alternatename", "othername"}
 PAGE = 100
+BIBLISSIMA = re.compile(r"(?:\bbiblissima\s*:\s*|data\.biblissima\.fr/(?:entity/|w/Item:|wiki/Item:))(Q\d+)\b", re.I)
 
 
 class Shape(NamedTuple):
@@ -467,6 +468,7 @@ class Shape(NamedTuple):
     corpus_texts: Dict[str, Set[str]]
     text_corpus: Dict[str, str]
     labels: Dict[str, str]
+    bibl: Dict[int, str]
 
 
 def loose(value: str) -> str:
@@ -496,8 +498,19 @@ def texts_of(value) -> List[str]:
     return out
 
 
-def node_meta() -> Tuple[Dict[int, str], Dict[int, List[str]], Dict[int, List[str]]]:
-    declared, alts, creators = {}, {}, {}
+def biblissima_of(core: dict, more: dict) -> Optional[str]:
+    for group in (core, more):
+        for term, value in group.items():
+            if term_name(term) in ("identifier", "source", "relation", "biblissima", "sameas", "seealso"):
+                for text in texts_of(value):
+                    found = BIBLISSIMA.search(text)
+                    if found:
+                        return found.group(1).upper()
+    return None
+
+
+def node_meta() -> Tuple[Dict[int, str], Dict[int, List[str]], Dict[int, List[str]], Dict[int, str]]:
+    declared, alts, creators, bibl = {}, {}, {}, {}
     for key, resource, core, more in db.session.query(Collection.id, Collection.resource, Collection.dublin_core, Collection.extensions):
         core, more = core or {}, more or {}
         kind = None if resource else declared_type(core.get("type")) if core.get("type") else None
@@ -508,7 +521,10 @@ def node_meta() -> Tuple[Dict[int, str], Dict[int, List[str]], Dict[int, List[st
             alts[key] = names
         if core.get("creator"):
             creators[key] = texts_of(core["creator"])
-    return declared, alts, creators
+        found = biblissima_of(core, more)
+        if found:
+            bibl[key] = found
+    return declared, alts, creators, bibl
 
 
 def build_shape(snap) -> Shape:
@@ -528,7 +544,7 @@ def build_shape(snap) -> Shape:
         key = snap.by_identifier.get(item.root or "")
         labels[item.name] = snap.nodes[key].title if key is not None else item.name
     root = snap.by_identifier.get(config.ROOT_ID)
-    declared, named, creators = node_meta()
+    declared, named, creators, bibl = node_meta()
     kinds: Dict[int, str] = {}
     below: Dict[int, Set[str]] = {}
 
@@ -563,7 +579,7 @@ def build_shape(snap) -> Shape:
         above = [snap.nodes[item].title for item in parents.get(key, []) if item != root]
         heads[key] = loose(" ".join([node.title, *above]))
         words[key] = loose(" ".join([node.title, node.description or "", node.identifier, *above, *names, *creators.get(key, [])]))
-    return Shape(kinds, below, langs, words, titles, text_langs, alts, heads, snap, corpus_texts, text_corpus, labels)
+    return Shape(kinds, below, langs, words, titles, text_langs, alts, heads, snap, corpus_texts, text_corpus, labels, bibl)
 
 
 def texts_stamp() -> tuple:
@@ -752,7 +768,8 @@ def edition_items(found: Shape, urns: Iterable[str], sizes: Dict[str, int], sour
     out = []
     for item in keys[:limit]:
         urn = snap.nodes[item].identifier
-        out.append({"id": urn, "label": snap.nodes[item].title, **edition_of(found, urn, sizes, sources)})
+        out.append({"id": urn, "label": snap.nodes[item].title, **edition_of(found, urn, sizes, sources),
+                    **({"biblissima": found.bibl[item]} if item in found.bibl else {})})
     return out
 
 
@@ -787,6 +804,8 @@ def browse_route():
         other = snap.nodes[child]
         item = {"id": other.identifier, "label": other.title, "kind": found.kinds.get(child, "collection"),
                 "tokens": counts.tokens_of(texts, sizes)}
+        if child in found.bibl:
+            item["biblissima"] = found.bibl[child]
         if other.resource:
             item.update(edition_of(found, other.identifier, sizes, sources))
         else:
@@ -816,6 +835,8 @@ def browse_route():
         "children": children, "kinds": dict(kinds), "total": len(kids), "start": start, "limit": limit,
         "more": start + limit < len(kids),
     }
+    if key in found.bibl:
+        out["biblissima"] = found.bibl[key]
     if within:
         out["within"] = within
     if not top and pool is not None and scope is not everything:
