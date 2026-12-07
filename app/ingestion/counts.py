@@ -228,16 +228,18 @@ def census_rows() -> List[tuple]:
     return db.session.execute(select(Text.identifier, Text.derived, Text.corpus_id).where(Text.state.isnot(None))).all()
 
 
-def count_file(path: str) -> Optional[int]:
-    total = 0
+def count_file(path: str) -> Tuple[Optional[int], str]:
+    total, title = 0, ""
     try:
         with gzip.open(path, "rt", encoding="utf-8") as handle:
             for line in handle:
-                for leaf in json.loads(line).get("passages") or []:
+                document = json.loads(line)
+                title = title or " ".join(str((document.get("edition") or {}).get("title") or "").split())
+                for leaf in document.get("passages") or []:
                     total += len(texts.TOKEN.findall(leaf.get("text") or ""))
     except (OSError, ValueError, EOFError):
-        return None
-    return total
+        return None, title
+    return total, title
 
 
 def update_census(rows: Optional[List[tuple]] = None) -> int:
@@ -249,11 +251,12 @@ def update_census(rows: Optional[List[tuple]] = None) -> int:
     out, done = {}, 0
     for identifier, derived, corpus_id in rows:
         item = known.get(identifier)
-        if item and item[0] == derived:
+        if item and item[0] == derived and len(item) > 2:
             out[identifier] = item
             continue
         corpus = corpora.get(corpus_id)
-        out[identifier] = [derived, (count_file(docs_path(corpus, identifier)) or 0) if corpus is not None and derived else 0]
+        total, title = count_file(docs_path(corpus, identifier)) if corpus is not None and derived else (0, "")
+        out[identifier] = [derived, total or 0, title]
         done += 1
         if done % 500 == 0:
             tasks.write("census", {"texts": {**known, **out}, "updated": time.time()})
@@ -261,7 +264,7 @@ def update_census(rows: Optional[List[tuple]] = None) -> int:
     return done
 
 
-CENSUS = {"mtime": None, "texts": {}, "stamps": {}, "checked": 0.0, "started": 0.0}
+CENSUS = {"mtime": None, "texts": {}, "titles": {}, "stamps": {}, "checked": 0.0, "started": 0.0}
 
 
 def census() -> Dict[str, int]:
@@ -271,7 +274,9 @@ def census() -> Dict[str, int]:
         mtime = None
     if mtime != CENSUS["mtime"]:
         found = (tasks.read("census") or {}).get("texts") or {}
-        CENSUS.update(mtime=mtime, texts={urn: item[1] for urn, item in found.items()}, stamps={urn: item[0] for urn, item in found.items()})
+        CENSUS.update(mtime=mtime, texts={urn: item[1] for urn, item in found.items()},
+                      titles={urn: item[2] for urn, item in found.items() if len(item) > 2 and item[2]},
+                      stamps={urn: item[0] if len(item) > 2 else None for urn, item in found.items()})
     now = time.monotonic()
     if now - CENSUS["checked"] > CENSUS_CHECK:
         CENSUS["checked"] = now
@@ -287,6 +292,11 @@ def census() -> Dict[str, int]:
                 CENSUS["started"] = now
                 tasks.start("census", "census")
     return CENSUS["texts"]
+
+
+def titles() -> Dict[str, str]:
+    census()
+    return CENSUS["titles"]
 
 
 def tokens_of(urns, found: Dict[str, int]) -> Optional[int]:
