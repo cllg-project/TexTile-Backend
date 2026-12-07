@@ -174,7 +174,7 @@ def collection_hits(q: str, start: int = 0, limit: int = 8) -> tuple:
     hits = [key for key in ranked(q, keys, found) if matches(found, key, words) == len(words)]
     parents = parents_of(snap)
     return len(hits), [aliased({"id": snap.nodes[key].identifier, "label": snap.nodes[key].title, "kind": found.kinds.get(key, "collection"),
-                                "count": len(found.below[key]), "path": path_of(snap, parents, key)[-2:]}, found, key, q) for key in hits[start:start + limit]]
+                                "count": size_of(found, key), "path": path_of(snap, parents, key)[-2:]}, found, key, q) for key in hits[start:start + limit]]
 
 
 @blueprint.get("/search/")
@@ -464,6 +464,9 @@ class Shape(NamedTuple):
     alts: Dict[int, List[str]]
     heads: Dict[int, str]
     snap: Any
+    corpus_texts: Dict[str, Set[str]]
+    text_corpus: Dict[str, str]
+    labels: Dict[str, str]
 
 
 def loose(value: str) -> str:
@@ -510,7 +513,20 @@ def node_meta() -> Tuple[Dict[int, str], Dict[int, List[str]], Dict[int, List[st
 
 def build_shape(snap) -> Shape:
     parents = parents_of(snap)
-    text_langs = dict(db.session.execute(select(Text.identifier, Text.lang).where(Text.state.isnot(None))).all())
+    rows = db.session.execute(select(Text.identifier, Text.lang, Text.corpus_id).where(Text.state.isnot(None))).all()
+    text_langs = {urn: lang for urn, lang, _ in rows}
+    corpora = {item.id: item for item in Corpus.query.all()}
+    corpus_texts: Dict[str, Set[str]] = {}
+    text_corpus: Dict[str, str] = {}
+    for urn, _, corpus_id in rows:
+        top = corpora[corpus_id].root if corpus_id in corpora else None
+        if top:
+            corpus_texts.setdefault(top, set()).add(urn)
+            text_corpus[urn] = top
+    labels = {}
+    for item in corpora.values():
+        key = snap.by_identifier.get(item.root or "")
+        labels[item.name] = snap.nodes[key].title if key is not None else item.name
     root = snap.by_identifier.get(config.ROOT_ID)
     declared, named, creators = node_meta()
     kinds: Dict[int, str] = {}
@@ -547,12 +563,14 @@ def build_shape(snap) -> Shape:
         above = [snap.nodes[item].title for item in parents.get(key, []) if item != root]
         heads[key] = loose(" ".join([node.title, *above]))
         words[key] = loose(" ".join([node.title, node.description or "", node.identifier, *above, *names, *creators.get(key, [])]))
-    return Shape(kinds, below, langs, words, titles, text_langs, alts, heads, snap)
+    return Shape(kinds, below, langs, words, titles, text_langs, alts, heads, snap, corpus_texts, text_corpus, labels)
 
 
 def texts_stamp() -> tuple:
-    return tuple(db.session.execute(select(func.count(Text.id), func.sum(Text.id), func.sum(func.length(Text.lang)),
-                                           func.sum(func.unicode(Text.lang))).where(Text.state.isnot(None))).first())
+    found = db.session.execute(select(func.count(Text.id), func.sum(Text.id), func.sum(func.length(Text.lang)),
+                                      func.sum(func.unicode(Text.lang)), func.sum(Text.corpus_id)).where(Text.state.isnot(None))).first()
+    roots = db.session.execute(select(func.group_concat(Corpus.name + "=" + func.coalesce(Corpus.root, "")))).scalar()
+    return (*found, roots)
 
 
 hierarchy.derive("shape", build_shape, texts_stamp)
@@ -581,7 +599,11 @@ def scope_item(found: Shape, parents: Dict[int, List[int]], key: int) -> dict:
     item = {"type": "edition" if node.resource else "collection", "id": node.identifier, "label": node.title,
             "kind": found.kinds.get(key, "collection"), "path": path_of(snap, parents, key)[-2:]}
     if not node.resource:
-        item["count"] = len(found.below.get(key, ()))
+        item["count"] = size_of(found, key)
+        return item
+    top = snap.by_identifier.get(found.text_corpus.get(node.identifier) or "")
+    if top is not None and snap.nodes[top].title not in item["path"]:
+        item["path"] = [snap.nodes[top].title, *item["path"]]
     return item
 
 
@@ -698,17 +720,50 @@ def unsure(response, waiting: bool):
     return response
 
 
-def edition_items(found: Shape, key: int, sizes: Dict[str, int], limit: int = 20) -> List[dict]:
+def members(found: Shape, identifier: str) -> Optional[Set[str]]:
+    if not identifier or identifier == config.ROOT_ID:
+        return None
+    if identifier in found.corpus_texts:
+        return found.corpus_texts[identifier]
+    key = found.snap.by_identifier.get(identifier)
+    return found.below.get(key) if key is not None else None
+
+
+def size_of(found: Shape, key: int) -> int:
+    below = found.below.get(key, set())
+    mine = found.corpus_texts.get(found.snap.nodes[key].identifier)
+    return len(below & mine) if mine is not None else len(below)
+
+
+def edition_of(found: Shape, urn: str, sizes: Dict[str, int], sources: Dict[str, str]) -> dict:
+    top = found.text_corpus.get(urn)
+    key = found.snap.by_identifier.get(top or "")
+    out = {"lang": found.text_langs.get(urn) or "", "tokens": sizes.get(urn), "corpus": top or "",
+           "corpus_label": found.snap.nodes[key].title if key is not None else ""}
+    if sources.get(urn):
+        out["source"] = sources[urn]
+    return out
+
+
+def edition_items(found: Shape, urns: Iterable[str], sizes: Dict[str, int], sources: Dict[str, str], limit: int = 20) -> List[dict]:
     snap = found.snap
-    keys = [snap.by_identifier[urn] for urn in found.below.get(key, ()) if urn in snap.by_identifier]
+    keys = [snap.by_identifier[urn] for urn in urns if urn in snap.by_identifier]
     keys.sort(key=lambda item: (fold(snap.nodes[item].title), snap.nodes[item].identifier))
-    return [{"id": snap.nodes[item].identifier, "label": snap.nodes[item].title, "lang": found.text_langs.get(snap.nodes[item].identifier) or "",
-             "tokens": sizes.get(snap.nodes[item].identifier)} for item in keys[:limit]]
+    out = []
+    for item in keys[:limit]:
+        urn = snap.nodes[item].identifier
+        out.append({"id": urn, "label": snap.nodes[item].title, **edition_of(found, urn, sizes, sources)})
+    return out
+
+
+def langs_of(found: Shape, urns: Iterable[str]) -> Counter:
+    return Counter(found.text_langs.get(urn) or "" for urn in urns)
 
 
 @blueprint.get("/browse/")
 def browse_route():
     identifier = (request.args.get("id") or "").strip() or config.ROOT_ID
+    within = (request.args.get("within") or "").strip()
     start, limit = page_args()
     found = shape()
     snap = found.snap
@@ -716,39 +771,59 @@ def browse_route():
     if key is None or snap.nodes[key].resource:
         return jsonify({"message": "unknown collection"}), 404
     node = snap.nodes[key]
-    sizes = counts.census()
-    kids = [child for child in snap.children.get(key, []) if child in snap.nodes and found.below.get(child)]
-    kids.sort(key=lambda child: (ORDER.get(found.kinds.get(child), 9), fold(snap.nodes[child].title)))
+    top = identifier == config.ROOT_ID
+    pool = members(found, within) if within else found.corpus_texts.get(identifier)
+    sizes, sources = counts.census(), counts.titles()
+
+    def own(child: int) -> Set[str]:
+        below = found.below.get(child, set())
+        mine = found.corpus_texts.get(snap.nodes[child].identifier) if top else pool
+        return below & mine if mine is not None else below
+
+    kids = [(child, texts) for child in snap.children.get(key, []) if child in snap.nodes for texts in [own(child)] if texts]
+    kids.sort(key=lambda pair: (ORDER.get(found.kinds.get(pair[0]), 9), fold(snap.nodes[pair[0]].title)))
     children = []
-    for child in kids[start:start + limit]:
+    for child, texts in kids[start:start + limit]:
         other = snap.nodes[child]
         item = {"id": other.identifier, "label": other.title, "kind": found.kinds.get(child, "collection"),
-                "tokens": counts.tokens_of(found.below[child], sizes)}
+                "tokens": counts.tokens_of(texts, sizes)}
         if other.resource:
-            item["lang"] = found.text_langs.get(other.identifier) or ""
+            item.update(edition_of(found, other.identifier, sizes, sources))
         else:
-            item["count"] = len(found.below[child])
-            item["langs"] = [lang for lang, _ in found.langs.get(child, Counter()).most_common() if lang]
+            item["count"] = len(texts)
+            mixed = found.langs.get(child, Counter()) if texts is found.below.get(child) else langs_of(found, texts)
+            item["langs"] = [lang for lang, _ in mixed.most_common() if lang]
             if item["count"] == 1:
-                item["text"] = next(iter(found.below[child]))
+                item["text"] = next(iter(texts))
             if item["kind"] == "work":
-                item["editions"] = edition_items(found, child, sizes)
+                item["editions"] = edition_items(found, texts, sizes, sources)
         children.append(item)
-    kinds = Counter(found.kinds.get(child, "collection") for child in kids)
-    path = [] if identifier == config.ROOT_ID else ancestors(identifier)
+    kinds = Counter(found.kinds.get(child, "collection") for child, _ in kids)
+    path = [] if top else ancestors(identifier)
     for item in path:
         item["kind"] = found.kinds.get(snap.by_identifier.get(item["id"]), "collection")
     row = Collection.query.filter_by(identifier=identifier).first()
-    langs = [{"id": lang, "texts": count} for lang, count in found.langs.get(key, Counter()).most_common() if lang]
-    total = counts.tokens_of(found.below.get(key, ()), sizes)
-    return unsure(jsonify({
-        "id": node.identifier, "label": node.title, "kind": "root" if identifier == config.ROOT_ID else found.kinds.get(key, "collection"),
-        "description": node.description or "", "count": len(found.below.get(key, ())), "langs": langs,
+    everything = found.below.get(key, set())
+    scope = everything & pool if pool is not None and not top else everything
+    mixed = found.langs.get(key, Counter()) if scope is everything else langs_of(found, scope)
+    langs = [{"id": lang, "texts": count} for lang, count in mixed.most_common() if lang]
+    total = counts.tokens_of(scope, sizes)
+    out = {
+        "id": node.identifier, "label": node.title, "kind": "root" if top else found.kinds.get(key, "collection"),
+        "description": node.description or "", "count": len(scope), "langs": langs,
         "tokens": total,
         "meta": dublin(row), "path": path, "parents": parent_items(snap, found, parents_of(snap), key), "alts": found.alts.get(key, []),
         "children": children, "kinds": dict(kinds), "total": len(kids), "start": start, "limit": limit,
         "more": start + limit < len(kids),
-    }), total is None)
+    }
+    if within:
+        out["within"] = within
+    if not top and pool is not None and scope is not everything:
+        others = everything - pool
+        if others and found.kinds.get(key) == "work":
+            out["others"] = edition_items(found, others, sizes, sources, limit=50)
+        out["elsewhere"] = len(others)
+    return unsure(jsonify(out), total is None)
 
 
 @blueprint.get("/authors/")
