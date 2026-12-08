@@ -12,6 +12,7 @@ from urllib.parse import quote, urlencode
 
 from dapytains.app.database import Collection, db
 from flask import Blueprint, Response, jsonify, request, stream_with_context
+from lxml import etree
 from sqlalchemy import func, select
 
 from .. import limits
@@ -1049,6 +1050,58 @@ def also_in(identifier: str, chain: List[dict]) -> List[dict]:
     return out
 
 
+TEI = "{http://www.tei-c.org/ns/1.0}"
+NAMES = (f"{TEI}name", f"{TEI}persName", f"{TEI}orgName")
+HEADERS: "OrderedDict[tuple, List[dict]]" = OrderedDict()
+
+
+def words_of(element) -> str:
+    return " ".join("".join(element.itertext()).split())
+
+
+def role_of(resp) -> str:
+    parts = [resp.text or ""]
+    for child in resp:
+        if child.tag not in NAMES:
+            parts.append("".join(child.itertext()))
+        parts.append(child.tail or "")
+    return " ".join("".join(parts).split()).strip(" ,;:")
+
+
+def responsibles(path: Optional[str]) -> List[dict]:
+    try:
+        key = (path, os.path.getmtime(path))
+    except (OSError, TypeError):
+        return []
+    if key in HEADERS:
+        return HEADERS[key]
+    found = []
+    try:
+        for _, header in etree.iterparse(path, events=("end",), tag=f"{TEI}teiHeader"):
+            for stmt in header.iterfind(f"{TEI}fileDesc/{TEI}titleStmt/{TEI}respStmt"):
+                found.append(stmt)
+            for stmt in header.iterfind(f"{TEI}fileDesc/{TEI}editionStmt/{TEI}respStmt"):
+                found.append(stmt)
+            found = [item for item in (statement(stmt) for stmt in found[:12]) if item]
+            break
+    except (etree.XMLSyntaxError, OSError):
+        found = []
+    HEADERS[key] = found
+    while len(HEADERS) > 200:
+        HEADERS.popitem(last=False)
+    return found
+
+
+def statement(stmt) -> Optional[dict]:
+    org = ", ".join(words_of(item) for item in stmt.iterfind(f"{TEI}orgName") if words_of(item))
+    role = "; ".join(role for role in (role_of(item) for item in stmt.iterfind(f"{TEI}resp")) if role)
+    names = [words_of(item) for item in stmt.iter(f"{TEI}name", f"{TEI}persName") if words_of(item)]
+    names = list(dict.fromkeys(names))
+    if not (org or names):
+        return None
+    return {"org": org, "role": role, "names": names}
+
+
 def section_key(leaf: dict, index: int) -> str:
     parents = leaf.get("parent_refs") or []
     return parents[-1] if parents else f"chunk:{index}"
@@ -1105,8 +1158,8 @@ def read_route():
             "_source": SOURCE + ["edition", "verse", "work.creator"]})["hits"]["hits"]
         if not first:
             return jsonify({"message": "this text is not in the index"}), 404
-        shape = outline(es, urn, units_of(urn))
-        sections = shape["sections"]
+        plan = outline(es, urn, units_of(urn))
+        sections = plan["sections"]
         keys = list(sections)
         wanted = request.args.get("sec") or ""
         ref = request.args.get("ref") or ""
@@ -1137,11 +1190,17 @@ def read_route():
     row = Text.query.filter(Text.identifier == urn, Text.state.isnot(None)).first()
     corpus = db.session.get(Corpus, row.corpus_id) if row is not None else None
     at = keys.index(wanted) if wanted in keys else -1
+    found = shape()
+    info = describe(source, found.labels)
+    known = {"text": urn, "work": info["work"]["urn"], "author": info["author"]["id"]}
+    bibl = {name: found.bibl[key] for name, value in known.items()
+            for key in [found.snap.by_identifier.get(value or "")] if key in found.bibl}
     return jsonify({
-        **describe(source), "verse": bool(source.get("verse")), "edition": source.get("edition") or {},
-        "toc": shape["toc"], "sections": [{key: value for key, value in item.items() if key != "chunks"} for item in sections.values()],
+        **info, "verse": bool(source.get("verse")), "edition": source.get("edition") or {}, "biblissima": bibl,
+        "responsibles": responsibles(row.stored if row is not None else None),
+        "toc": plan["toc"], "sections": [{key: value for key, value in item.items() if key != "chunks"} for item in sections.values()],
         "section": wanted, "prev": keys[at - 1] if at > 0 else None, "next": keys[at + 1] if 0 <= at < len(keys) - 1 else None,
-        "lines": lines, "words": shape["words"], "collections": chain, "also": also_in(urn, chain),
+        "lines": lines, "words": plan["words"], "collections": chain, "also": also_in(urn, chain),
         "path": row.path if row is not None else None, "updated": row.updated.isoformat() if row is not None and row.updated else None,
         "source": corpus.source if corpus is not None else None, "commit": corpus.commit if corpus is not None else None,
         "corpus_root": corpus.root if corpus is not None else None,
