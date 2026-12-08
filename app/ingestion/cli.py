@@ -2,6 +2,7 @@ import json
 import os
 import time
 from datetime import datetime
+from urllib.parse import parse_qs
 
 import click
 from flask import current_app
@@ -511,7 +512,7 @@ def title(identifier, title):
 
 @ingest_group.command("task", hidden=True)
 @click.argument("name")
-@click.argument("kind", type=click.Choice(["stats", "census", "count"]))
+@click.argument("kind", type=click.Choice(["stats", "census", "count", "spread"]))
 @click.argument("value", required=False, default="")
 def task(name, kind, value):
     from . import counts, indexer, tasks, texts
@@ -525,6 +526,9 @@ def task(name, kind, value):
                     counts.compute(name, value, generation)
                 elif kind == "census":
                     click.echo(f"{counts.update_census()} texts counted")
+                elif kind == "spread":
+                    asked = {key: items[0] for key, items in parse_qs(value, keep_blank_values=True).items()}
+                    texts.spread_now(name, asked.get("scope", ""), asked.get("mode", "token"), asked.get("q", ""))
                 else:
                     with current_app.test_request_context("/texts/concordance/count/?" + value):
                         q, _, lemma, tests, query, _ = texts.concordance_ask()

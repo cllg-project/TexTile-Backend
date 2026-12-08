@@ -1152,6 +1152,7 @@ def read_route():
 TOP = 50
 SPLIT = 30
 SPREAD_MAX_CHUNKS = int(os.getenv("STATS_SPREAD_MAX_CHUNKS", "3000"))
+SPREAD_LIVE_CHUNKS = int(os.getenv("STATS_SPREAD_LIVE_CHUNKS", "300"))
 
 
 def generation() -> str:
@@ -1173,13 +1174,21 @@ def split_of(scope: str, source: dict, parents: List[str]) -> tuple:
     return f"chunk:{chunk.get('index') or 0}", f"{chunk.get('start')}–{chunk.get('end')}"
 
 
+def spread_query(scope: str, mode: str, wanted: str) -> dict:
+    return {"bool": {"must": [candidates([norm(wanted)], "lemma" if mode == "lemma" else "form")], "filter": scope_filter(scope)}}
+
+
+def single_scope(scope: str) -> bool:
+    return scope.startswith("work:") or scope.startswith("edition:") or scope.startswith("text:")
+
+
 def spread(scope: str, mode: str, wanted: str) -> List[tuple]:
     lemma = mode == "lemma"
     test = term_test(wanted, lemma)
     counts: "OrderedDict[str, list]" = OrderedDict()
-    single = scope.startswith("work:") or scope.startswith("edition:") or scope.startswith("text:")
+    single = single_scope(scope)
     es = indexer.client()
-    query = {"bool": {"must": [candidates([norm(wanted)], "lemma" if lemma else "form")], "filter": scope_filter(scope)}}
+    query = spread_query(scope, mode, wanted)
     if not single and es.count(index=config.CHUNKS_INDEX, body={"query": query})["count"] > SPREAD_MAX_CHUNKS:
         return []
     if single:
@@ -1190,8 +1199,11 @@ def spread(scope: str, mode: str, wanted: str) -> List[tuple]:
             for leaf in source.get("passages") or []:
                 key, label = split_of(scope, source, leaf.get("parent_refs") or [])
                 counts.setdefault(key, [label, 0])
-    fields = ["text_urn", "text_title", "lang", "chunk.index", "chunk.start", "chunk.end"] + (
-        ["annotations", "passages.ref", "passages.parent_refs"] if lemma else ["passages.parent_refs", "passages.text"])
+    fields = ["text_urn", "text_title", "lang", "chunk.index", "chunk.start", "chunk.end"]
+    if lemma:
+        fields += ["annotations.lemma"] + (["annotations.ref", "passages.ref", "passages.parent_refs"] if single else [])
+    else:
+        fields += ["passages.text"] + (["passages.parent_refs"] if single else [])
     seen: Dict = {}
     for hit in scroll(es, {"query": query, "_source": fields}, page=200):
         source = hit["_source"]
@@ -1199,7 +1211,11 @@ def spread(scope: str, mode: str, wanted: str) -> List[tuple]:
             lat = latin(source.get("lang"))
             above = {leaf.get("ref"): leaf.get("parent_refs") or [] for leaf in source.get("passages") or []}
             for item in source.get("annotations") or []:
-                if test({"l": lemma_key(item.get("lemma") or "", lat), "lat": lat, "n": norm(item.get("form") or "")}):
+                name = item.get("lemma") or ""
+                found = seen.get((name, lat))
+                if found is None:
+                    found = seen[(name, lat)] = test({"l": lemma_key(name, lat), "lat": lat})
+                if found:
                     key, label = split_of(scope, source, above.get(item.get("ref"), []))
                     counts.setdefault(key, [label, 0])[1] += 1
             continue
@@ -1225,6 +1241,35 @@ def spread(scope: str, mode: str, wanted: str) -> List[tuple]:
     return rows
 
 
+def spread_name(scope: str, mode: str, q: str) -> str:
+    return tasks.named("spread", config.CHUNKS_INDEX, scope, mode, norm(q), generation())
+
+
+def spread_now(name: str, scope: str, mode: str, q: str) -> dict:
+    rows = spread(scope, mode, q)
+    found = {"dist": [row[2] for row in rows], "sections": [{"key": row[0], "label": row[1], "short": row[1]} for row in rows]}
+    tasks.write(name, {"value": found, "created": time.time()})
+    return found
+
+
+def spread_of(scope: str, mode: str, q: str) -> dict:
+    name = spread_name(scope, mode, q)
+    found = tasks.read(name)
+    if found and found.get("failed"):
+        return {"dist": [], "sections": []}
+    if found:
+        return found["value"]
+    chunks = indexer.client().count(index=config.CHUNKS_INDEX, body={"query": spread_query(scope, mode, q)})["count"]
+    if chunks <= SPREAD_LIVE_CHUNKS:
+        with counts.lock_for(name):
+            found = tasks.read(name)
+            return found["value"] if found and not found.get("failed") else spread_now(name, scope, mode, q)
+    if chunks > SPREAD_MAX_CHUNKS and not single_scope(scope):
+        return {"dist": [], "sections": []}
+    tasks.start(name, "spread", urlencode({"scope": scope, "mode": mode, "q": q}))
+    return {"spread": "pending"}
+
+
 @blueprint.get("/stats/")
 def stats_route():
     scope = (request.args.get("scope") or "").strip()
@@ -1244,12 +1289,11 @@ def stats_route():
         if q:
             look = counts.lookup(found["name"], mode, q, found["tokens"])
             if look["found"]:
-                rows = spread(scope, mode, q)
-                look.update({"dist": [row[2] for row in rows], "sections": [{"key": row[0], "label": row[1], "short": row[1]} for row in rows]})
+                look.update(spread_of(scope, mode, q))
             out["lookup"] = look
     except Exception as error:
         return failed(error)
-    return jsonify(out)
+    return unsure(jsonify(out), (out.get("lookup") or {}).get("spread") == "pending")
 
 
 @blueprint.get("/stats/scopes/")
