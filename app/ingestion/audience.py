@@ -35,10 +35,16 @@ def store() -> DiskCache:
     return DiskCache(os.path.join(disk_cache.directory, "audience"), ttl=max(60, int(os.getenv("AUDIENCE_CACHE_SECONDS", "3600") or 3600)))
 
 
-def ask(method: str, **params) -> dict:
+def empty(answer) -> bool:
+    if isinstance(answer, dict):
+        return all(not value for value in answer.values())
+    return not answer
+
+
+def ask(method: str, fresh: bool = False, **params) -> dict:
     found = settings()
     key = {"method": method, **params}
-    kept = store().get("matomo", key)
+    kept = None if fresh else store().get("matomo", key)
     if kept is not None:
         return kept
     if not ready():
@@ -53,7 +59,8 @@ def ask(method: str, **params) -> dict:
     if isinstance(answer, dict) and answer.get("result") == "error":
         raise AudienceError(f"matomo says: {answer.get('message') or 'error'}")
     kept = {"updated": datetime.now(timezone.utc).isoformat(timespec="seconds"), "data": answer}
-    store().set("matomo", key, kept)
+    if not fresh and not empty(answer):
+        store().set("matomo", key, kept)
     return kept
 
 
@@ -169,10 +176,43 @@ def audience_texts_route():
     return jsonify({"updated": answer["updated"], "refreshing": False, "texts": texts})
 
 
+def diagnose(days: int = 30) -> dict:
+    found = settings()
+    if not found["api"]:
+        return {"problem": "api"}
+    if not found["token"]:
+        return {"problem": "token"}
+    try:
+        site = ask("SitesManager.getSiteFromId", fresh=True)["data"]
+    except AudienceError as error:
+        return {"problem": "site", "message": str(error), "site": found["site"]}
+    out = {"site": {"id": found["site"], "name": (site or {}).get("name") if isinstance(site, dict) else None,
+                    "url": (site or {}).get("main_url") if isinstance(site, dict) else None}}
+    try:
+        visits = ask("VisitsSummary.get", fresh=True, period="range", date=f"last{days}")["data"]
+        rows = ask("Actions.getPageUrls", fresh=True, period="range", date=f"last{days}", flat=1, filter_limit=-1)["data"]
+    except AudienceError as error:
+        return {**out, "problem": "matomo", "message": str(error)}
+    snap = hierarchy.snapshot()
+    rows = rows if isinstance(rows, list) else []
+    hits = [hit for hit in (target(row.get("url") or "") for row in rows) if hit and hit[1] in snap.by_identifier]
+    out.update({"visits": int((visits or {}).get("nb_visits") or 0) if isinstance(visits, dict) else 0,
+                "pages": len(rows), "matched": len(hits), "days": days,
+                "examples": [row.get("url") or row.get("label") for row in rows[:3]]})
+    if not out["visits"]:
+        out["problem"] = "visits"
+    elif not hits:
+        out["problem"] = "pages"
+    return out
+
+
 @blueprint.get("/status")
 @admin
 def audience_status_route():
-    return jsonify({"configured": ready(), "refreshing": False, "updated": None})
+    out = {"configured": ready(), "refreshing": False, "updated": None}
+    if request.args.get("check"):
+        out["check"] = diagnose()
+    return jsonify(out)
 
 
 @blueprint.post("/refresh")
