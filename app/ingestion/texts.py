@@ -1,4 +1,6 @@
+import csv
 import html
+import io
 import os
 import re
 import threading
@@ -6,12 +8,13 @@ import time
 import unicodedata
 from collections import Counter, OrderedDict
 from typing import Any, Dict, Iterable, Iterator, List, NamedTuple, Optional, Set, Tuple
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 from dapytains.app.database import Collection, db
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, Response, jsonify, request, stream_with_context
 from sqlalchemy import func, select
 
+from .. import limits
 from ..search_routes import hierarchy
 from ..search_routes.text import fold
 from . import config, counts, indexer, taggers, tasks
@@ -334,6 +337,9 @@ CONCORDANCES: "OrderedDict[tuple, dict]" = OrderedDict()
 CONCORDANCE_LOCK = threading.Lock()
 KEPT_HITS = int(os.getenv("CONCORDANCE_KEPT_HITS", "20000"))
 MAX_HITS = int(os.getenv("CONCORDANCE_MAX_HITS", "5000"))
+EXPORT_MAX = int(os.getenv("CONCORDANCE_EXPORT_MAX", "200000"))
+EXPORT_HEAD = ["author_id", "author", "author_date", "work_id", "work", "work_date", "date_from", "date_to", "text_id", "text",
+               "edition", "edition_year", "corpus", "lang", "ref", "left", "keyword", "right"]
 
 
 def concordance_state(key: tuple) -> dict:
@@ -460,6 +466,81 @@ def concordance_route():
     elif counted and not counted.get("failed"):
         out["counted"] = {"total": counted["total"], "texts": counted["texts"]}
     return jsonify(out)
+
+
+def joined(items: List[dict]) -> str:
+    out = []
+    for index, item in enumerate(items):
+        if index and item["u"] != items[index - 1]["u"]:
+            out.append("/")
+        out.append(item["t"])
+    return " ".join(out)
+
+
+def export_rows(info: dict, stream: List[dict], tests: list, width: int) -> Iterator[list]:
+    author, work = info["author"], info["work"]
+    span = work.get("range") or author.get("range") or {}
+    for at in range(0, len(stream) - len(tests) + 1):
+        if not all(test(stream[at + step]) for step, test in enumerate(tests)):
+            continue
+        end = at + len(tests)
+        left, kw, right = stream[max(0, at - width):at], stream[at:end], stream[end:end + width]
+        before = joined(left) + (" /" if left and left[-1]["u"] != kw[0]["u"] else "")
+        after = ("/ " if right and right[0]["u"] != kw[-1]["u"] else "") + joined(right)
+        yield [author.get("id") or "", author.get("name") or "", author.get("date") or "",
+               work.get("urn") if work.get("urn") != info["text"] else "", work.get("title") or "", work.get("date") or "",
+               span.get("gte", ""), span.get("lte", ""), info["text"], info["title"], info["edition"], info.get("year") or "",
+               info["corpus_label"] or info["corpus"] or "", info["lang"], stream[at]["u"], before, joined(kw), after]
+
+
+@blueprint.get("/concordance/export/")
+def concordance_export_route():
+    q, mode, lemma, tests, query, _ = concordance_ask()
+    if query is None:
+        return jsonify({"message": "missing: q"}), 400
+    width = min(30, max(1, request.args.get("width", 6, type=int)))
+    if not limits.EXPORT_LIMIT.try_acquire():
+        return limits.busy_response(limits.EXPORT_LIMIT)
+    fields = SOURCE + (["annotations.form", "annotations.lemma", "annotations.ref"] if lemma else ["passages.ref", "passages.text"])
+    es, labels = indexer.client(), shape().labels
+
+    def lines() -> Iterator[str]:
+        out = io.StringIO()
+        writer = csv.writer(out, lineterminator="\r\n")
+
+        def take() -> str:
+            text = out.getvalue()
+            out.seek(0)
+            out.truncate()
+            return text
+
+        sent = 0
+        writer.writerow(EXPORT_HEAD)
+        yield "\ufeff" + take()
+        for hit in scroll(es, {"query": query, "_source": fields}, page=200):
+            source = hit["_source"]
+            for row in export_rows(describe(source, labels), chunk_stream(source, lemma), tests, width):
+                writer.writerow(row)
+                sent += 1
+                if sent >= EXPORT_MAX:
+                    break
+            yield take()
+            if sent >= EXPORT_MAX:
+                break
+
+    freed = []
+
+    def release() -> None:
+        if not freed:
+            freed.append(True)
+            limits.EXPORT_LIMIT.release()
+
+    name = re.sub(r"\W+", "_", q).strip("_")[:40] or "export"
+    response = Response(stream_with_context(lines()), mimetype="text/csv")
+    response.call_on_close(release)
+    response.headers["Content-Disposition"] = f"attachment; filename*=UTF-8''concordance-{quote(name)}.csv"
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @blueprint.get("/languages/")
