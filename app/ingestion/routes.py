@@ -244,7 +244,9 @@ def job_route(job_id):
 @blueprint.get("/titles")
 @admin
 def titles_route():
-    return jsonify({"titles": catalog.shared_titles()})
+    found = catalog.shared_titles(limit=100000, q=request.args.get("q", ""))
+    size = min(500, max(1, request.args.get("size", 200, type=int)))
+    return jsonify({"titles": found[:size], "total": len(found)})
 
 
 @blueprint.put("/titles")

@@ -7,7 +7,7 @@ from sqlalchemy import and_, delete, insert, select
 
 from ..search_routes.text import fold
 from . import catalog, config
-from .models import Corpus, Edit, LinkSource, NodeSource, ParentEdit, Text
+from .models import Corpus, Edit, LinkSource, NodeSource, ParentEdit, Text, Title
 
 HEAD = {"id": ("id", "identifier", "node"), "field": ("field", "champ", "property"),
         "language": ("language", "lang", "langue"), "value": ("value", "valeur")}
@@ -141,6 +141,11 @@ def detail(identifier: str) -> dict:
     }
     if own is not None:
         out["text"] = {"lang": own.lang, "chunks": len(own.chunks or []), "status": own.status}
+    names = [source["fields"]["title"] for source in sources if source["fields"] and source["fields"].get("title")]
+    if len(set(names)) > 1:
+        chosen = db.session.get(Title, collection.id)
+        out["names"] = {"default": names[0], "picked": chosen.title if chosen is not None else None,
+                        "from": [{"corpus": source["corpus"], "title": source["fields"]["title"]} for source in sources]}
     return out
 
 

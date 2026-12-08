@@ -357,22 +357,25 @@ def merge(corpus: Corpus, parsed: Optional[Parsed], texts: Dict[str, Optional[di
     return out
 
 
-def shared_titles(limit: int = 200) -> List[dict]:
+def shared_titles(limit: int = 200, q: str = "") -> List[dict]:
     rows = db.session.execute(
-        select(Collection.id, Collection.identifier, Collection.title, Corpus.name, NodeSource.data)
+        select(Collection.id, Collection.identifier, Collection.title, Collection.resource, Corpus.name, NodeSource.data)
         .join(NodeSource, NodeSource.collection_id == Collection.id)
         .join(Corpus, Corpus.id == NodeSource.corpus_id)
         .order_by(Collection.identifier, Corpus.rank, Corpus.id)
     )
     grouped: Dict[int, dict] = {}
-    for key, identifier, title, corpus, data in rows:
-        item = grouped.setdefault(key, {"identifier": identifier, "title": title, "titles": {}})
+    for key, identifier, title, resource, corpus, data in rows:
+        item = grouped.setdefault(key, {"identifier": identifier, "title": title, "resource": bool(resource), "titles": {}})
         item["titles"][corpus] = data["title"]
     picked = {row.collection_id for row in Title.query.all()}
+    wanted = " ".join(q.lower().split())
     out = []
     for key, item in grouped.items():
         if len(set(item["titles"].values())) > 1:
-            out.append({**item, "picked": key in picked})
+            hay = " ".join([item["identifier"], *item["titles"].values()]).lower()
+            if not wanted or wanted in hay:
+                out.append({**item, "default": next(iter(item["titles"].values())), "picked": key in picked})
     return out[:limit]
 
 
