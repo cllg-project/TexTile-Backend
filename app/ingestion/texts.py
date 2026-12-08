@@ -1,3 +1,4 @@
+import html
 import os
 import re
 import threading
@@ -179,14 +180,60 @@ def collection_hits(q: str, start: int = 0, limit: int = 8) -> tuple:
                                 "count": size_of(found, key), "path": path_of(snap, parents, key)[-2:]}, found, key, q) for key in hits[start:start + limit]]
 
 
+def marked(text: str, wanted: Set[str], width: int = 240) -> str:
+    spots = [match for match in TOKEN.finditer(text or "") if norm(match.group(0)) in wanted]
+    if not spots:
+        return html.escape(text[:width], quote=False)
+    begin = max(0, spots[0].start() - width // 3)
+    if begin:
+        begin = text.rfind(" ", 0, begin) + 1
+    end = max(min(len(text), begin + width), spots[0].end())
+    if end < len(text):
+        space = text.find(" ", end)
+        end = space if space > 0 else len(text)
+    out, last = [], begin
+    for match in spots:
+        if match.start() < begin or match.end() > end:
+            continue
+        out += [html.escape(text[last:match.start()], quote=False), "<mark>", html.escape(match.group(0), quote=False), "</mark>"]
+        last = match.end()
+    out.append(html.escape(text[last:end], quote=False))
+    return "".join(out)
+
+
+def lemma_hits(es, q: str, flt: list, start: int, size: int) -> Tuple[int, List[dict]]:
+    terms = q.split()
+    tests = [term_test(term, True) for term in terms]
+    found = es.search(index=config.CHUNKS_INDEX, body={
+        "query": {"bool": {"must": [candidates(terms, "lemma")], "filter": flt}},
+        "from": start, "size": size, "track_total_hits": True, "sort": [{"text_urn": "asc"}, {"chunk.index": "asc"}],
+        "_source": SOURCE + ["annotations.form", "annotations.lemma", "annotations.ref", "passages.ref", "passages.text"]})
+    labels, items = shape().labels, []
+    for hit in found["hits"]["hits"]:
+        source = hit["_source"]
+        lat, forms = latin(source.get("lang")), {}
+        for item in source.get("annotations") or []:
+            token = {"l": lemma_key(item.get("lemma") or "", lat), "lat": lat}
+            if any(test(token) for test in tests):
+                forms.setdefault(item.get("ref") or "", set()).add(norm(item.get("form") or ""))
+        shown = []
+        for leaf in source.get("passages") or []:
+            wanted = forms.get(leaf.get("ref") or "")
+            if wanted and len(shown) < 3:
+                shown.append({"ref": leaf.get("ref"), "html": marked(squeeze(leaf.get("text") or "").strip(), wanted)})
+        items.append({"type": "passage", **describe(source, labels), "hits": shown})
+    return found["hits"]["total"]["value"], items
+
+
 @blueprint.get("/search/")
 def search_route():
     q = (request.args.get("q") or "").strip()
+    mode = "lemma" if request.args.get("mode") == "lemma" else "form"
     kind = request.args.get("kind", "all")
     kind = "collection" if kind == "work" else kind
     page = max(1, request.args.get("page", 1, type=int))
     size = min(50, max(1, request.args.get("size", 10, type=int)))
-    out = {"q": q, "kind": kind, "page": page, "size": size, "total": 0, "collections": 0, "works": 0, "passages": 0, "items": []}
+    out = {"q": q, "mode": mode, "kind": kind, "page": page, "size": size, "total": 0, "collections": 0, "works": 0, "passages": 0, "items": []}
     if not q:
         return jsonify(out)
     offset = (page - 1) * size
@@ -194,6 +241,10 @@ def search_route():
         return jsonify({"message": "this page is too far, narrow the search"}), 400
     es, flt = indexer.client(), filters()
     try:
+        if mode == "lemma":
+            out["passages"], out["items"] = lemma_hits(es, q, flt, offset, size)
+            out["total"] = out["passages"]
+            return jsonify(out)
         works = []
         if kind != "passage":
             if kind == "collection":
