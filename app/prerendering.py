@@ -117,19 +117,22 @@ class DiskPrerenderedCacheClass:
 DiskPrerenderedCache = DiskPrerenderedCacheClass(verbose=bool(int(os.getenv("VERBOSE_CACHE", "0"))))
 
 
+SHEETS = {"html": "html", "text/plain": "text"}
+
+
 def media_key(media: str) -> str:
-    if media != "html":
+    if media not in SHEETS:
         return media
     from .ingestion import assets
-    found = assets.tag("html")
+    found = assets.tag(SHEETS[media])
     return f"{media}@{found}" if found else media
 
 
 def stylesheet_for(media: str, default: str) -> str:
-    if media != "html":
+    if media not in SHEETS:
         return default
     from .ingestion import assets
-    return assets.path("html")
+    return assets.path(SHEETS[media])
 
 
 class CustomXSLTransformer(Transformer):
@@ -221,6 +224,8 @@ def custom_document_view(resource, ref, start, end, tree, media, transformer: Tr
     if not ref and not start:
         with open(collection.filepath) as f:
             content = f.read()
+        if media and media != DEFAULT_MEDIA_TYPE and media in transformer.supported_media_types:
+            return transformer.transform(media, collection, content)
         return Response(content, mimetype=DEFAULT_MEDIA_TYPE)
 
     media = media or DEFAULT_MEDIA_TYPE
