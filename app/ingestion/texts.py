@@ -24,8 +24,9 @@ MARK = "̀-ͯ҃-҉᪰-᫿᷀-᷿⃐-⃿︠-︯"
 APOSTROPHES = "᾽’ʼ'᾿"
 TOKEN = re.compile(rf"(?:{LETTER}|[{MARK}])(?:{LETTER}|[{MARK}]|[{APOSTROPHES}])*")
 WINDOW = 10000
-SOURCE = ["text_urn", "text_title", "lang", "corpus", "author.id", "author.name", "author.date",
-          "work.urn", "work.title", "work.date", "edition.title", "chunk.start", "chunk.end", "chunk.index", "chunk.of"]
+SOURCE = ["text_urn", "text_title", "lang", "corpus", "author.id", "author.name", "author.date", "author.date_range",
+          "work.urn", "work.title", "work.date", "work.date_range", "edition.title", "edition.year",
+          "chunk.start", "chunk.end", "chunk.index", "chunk.of"]
 MODES = ("form", "lemma", "phrase")
 
 
@@ -126,14 +127,15 @@ def filters() -> List[dict]:
     return out
 
 
-def describe(source: dict) -> dict:
+def describe(source: dict, labels: Optional[Dict[str, str]] = None) -> dict:
     author, work, chunk = source.get("author") or {}, source.get("work") or {}, source.get("chunk") or {}
+    labels = shape().labels if labels is None else labels
     return {
         "text": source.get("text_urn"), "title": source.get("text_title") or work.get("title") or source.get("text_urn"),
-        "lang": source.get("lang") or "", "corpus": source.get("corpus"),
-        "author": {"id": author.get("id"), "name": author.get("name") or "", "date": author.get("date")},
-        "work": {"urn": work.get("urn"), "title": work.get("title") or "", "date": work.get("date")},
-        "edition": (source.get("edition") or {}).get("title") or "",
+        "lang": source.get("lang") or "", "corpus": source.get("corpus"), "corpus_label": labels.get(source.get("corpus") or "", ""),
+        "author": {"id": author.get("id"), "name": author.get("name") or "", "date": author.get("date"), "range": author.get("date_range")},
+        "work": {"urn": work.get("urn"), "title": work.get("title") or "", "date": work.get("date"), "range": work.get("date_range")},
+        "edition": (source.get("edition") or {}).get("title") or "", "year": (source.get("edition") or {}).get("year"),
         "chunk": {"start": chunk.get("start"), "end": chunk.get("end"), "index": chunk.get("index"), "of": chunk.get("of")},
     }
 
@@ -305,10 +307,11 @@ def advance(es, state: dict, body: dict, tests: list, lemma: bool, width: int) -
         state["chunks"] = found["total"]["value"]
     hits = found["hits"]
     strip = lambda items: [{"t": item["t"], "u": item["u"]} for item in items]
+    labels = shape().labels
     for hit in hits:
         source = hit["_source"]
         stream = chunk_stream(source, lemma)
-        info = describe(source)
+        info = describe(source, labels)
         for at in range(0, len(stream) - len(tests) + 1):
             if not all(test(stream[at + step]) for step, test in enumerate(tests)):
                 continue
@@ -316,6 +319,7 @@ def advance(es, state: dict, body: dict, tests: list, lemma: bool, width: int) -
             state["texts"].add(info["text"])
             state["hits"].append({
                 "text": info["text"], "title": info["title"], "work": info["work"], "author": info["author"],
+                "corpus": info["corpus_label"] or info["corpus"], "edition": info["edition"],
                 "lang": info["lang"], "ref": stream[at]["u"], "pos": (info["chunk"]["index"] or 0) * 100000 + at,
                 "left": strip(stream[max(0, at - width):at]), "kw": strip(stream[at:end]), "right": strip(stream[end:end + width]),
             })
