@@ -16,15 +16,18 @@ from .models import Corpus, LemmaDefault, LemmaModel, TaggerRun, Text, now
 LATIN = "biblissima-textes/papie-latin"
 FRENCH = "biblissima-textes/papie-french"
 GREEK = "biblissima-textes/papie-greek"
+IKELOS = "biblissima-textes/pie-thunder-greek"
 LEGACY = "biblissima-textes/papie-legacy"
 HUB = {
     LATIN: "c7c40de8c3bea5dac046a0cbf7b211515b976511",
     FRENCH: "8904f32d8a69f451a9137f1a278f98197b1e9603",
     GREEK: "1d6b4bb539a779644164607b1b2496602eae1f84",
+    IKELOS: "e71d8dec1df12dcbe894051c861bcfc53adbf48d",
     LEGACY: "b9bbd3836a9ef49cb1d587ec026926969f5526ed",
 }
 BUILTIN = {
     "grc": ("grc", "Ancient Greek", GREEK),
+    "grc_ikelos": ("grc", "Ancient Greek, Ikelos", IKELOS),
     "lasla": ("lat", "Latin, LASLA", LATIN),
     "fro": ("fro", "Old French", FRENCH),
     "frm": ("frm", "Middle French", FRENCH),
