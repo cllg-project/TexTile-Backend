@@ -23,6 +23,8 @@ RUN /opt/pie/bin/pip install --no-cache-dir --extra-index-url "https://download.
     && for name in ${GRECY_PIPELINES}; do \
          /opt/pie/bin/python -c "import sys; from pie_extended.processes.greek import grecy_addons; sys.exit(0 if grecy_addons(name=sys.argv[1]) else 1)" "$name" || exit 1; \
        done \
+    && /opt/pie/bin/python -c "import sys; from pie_extended.processes.greek import ikelos_addons; sys.exit(0 if ikelos_addons() else 1)" \
+    && /opt/pie/bin/python -c "import ikelos" \
     && /opt/pie/bin/pip check \
     && rm -rf /root/.cache/pip
 
