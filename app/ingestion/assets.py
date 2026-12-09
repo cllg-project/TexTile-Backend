@@ -9,22 +9,27 @@ from typing import Dict, List, Optional
 from dapytains.app.database import Collection, db
 from lxml import etree
 
-from . import config
+from . import config, styles
 from .manifest import combine, file_sha
 from .models import Asset, Corpus, Text, now
 
 FILES = {
     "html": "tei-to-html.xsl",
+    "css": "reader.css",
+    "legend": "conventions.html",
     "text": "tei-to-text.xsl",
     "elastic": "tei-to-elastic.xsl",
     "rng": "cllg-tei.rng",
     "sch": "cllg-tei.sch",
 }
-AFTER = {"html": "now", "text": "run", "elastic": "run", "rng": "run", "sch": "run"}
+AFTER = {"html": "now", "text": "run", "elastic": "run", "rng": "run", "sch": "run", "css": "now", "legend": "now"}
+PLAIN = ("css", "legend")
+TYPES = {"css": "text/css", "legend": "text/html"}
 MAX_SIZE = 8 * 1024 * 1024
 
 _seen: Dict[str, object] = {"stamp": None, "data": {}}
 _shas: Dict[tuple, str] = {}
+_served: Dict[tuple, str] = {}
 _lock = threading.Lock()
 
 
@@ -43,6 +48,10 @@ def default(kind: str) -> str:
         return config.rng_path()
     if kind == "sch":
         return config.sch_path()
+    if kind == "css":
+        return config.READER_CSS
+    if kind == "legend":
+        return config.CONVENTIONS
     raise AssetError(f"unknown file: {kind}")
 
 
@@ -108,6 +117,28 @@ def tag(kind: str) -> str:
     return (item.get("sha") or "")[:12] if item else ""
 
 
+def read_text(source: str) -> str:
+    with open(source, encoding="utf-8-sig") as handle:
+        return handle.read()
+
+
+def compiled(kind: str, source: str) -> str:
+    info = os.stat(source)
+    key = (kind, source, info.st_mtime_ns, info.st_size)
+    if key not in _served:
+        try:
+            text = read_text(source)
+            _served[key] = styles.scope(text) if kind == "css" else styles.legend(text)
+        except (UnicodeDecodeError, styles.StyleError) as error:
+            raise AssetError(str(error))
+    return _served[key]
+
+
+def served(kind: str, ident=None) -> str:
+    source = path(kind) if ident is None else default(kind) if ident == "default" else get(kind, ident).path
+    return compiled(kind, source) if os.path.isfile(source) else ""
+
+
 def save_pointer() -> None:
     data = {row.kind: {"id": row.id, "path": row.path, "sha": row.sha} for row in Asset.query.filter_by(active=True)}
     write_atomic(pointer(), json.dumps(data, indent=1, sort_keys=True).encode("utf-8"))
@@ -145,6 +176,8 @@ def check(kind: str, target: str, processor) -> None:
             Validator(processor, path("rng"), target)
         except Exception as error:
             raise AssetError(f"the rules do not compile: {first_error(error)}")
+    elif kind in PLAIN:
+        compiled(kind, target)
 
 
 def store(kind: str, name: str, content: bytes, note: str, user: Optional[str], processor) -> Asset:
@@ -154,10 +187,16 @@ def store(kind: str, name: str, content: bytes, note: str, user: Optional[str], 
         raise AssetError("the file is empty")
     if len(content) > MAX_SIZE:
         raise AssetError("the file is too big")
-    try:
-        etree.fromstring(content)
-    except etree.XMLSyntaxError as error:
-        raise AssetError(f"the file is not well formed xml: {first_error(error)}")
+    if kind in PLAIN:
+        try:
+            content.decode("utf-8")
+        except UnicodeDecodeError:
+            raise AssetError("the file is not utf-8 text")
+    else:
+        try:
+            etree.fromstring(content)
+        except etree.XMLSyntaxError as error:
+            raise AssetError(f"the file is not well formed xml: {first_error(error)}")
     sha = hashlib.sha256(content).hexdigest()
     same = Asset.query.filter_by(kind=kind, sha=sha).first()
     if same is not None:
@@ -242,28 +281,51 @@ def first_chunk(row: Text) -> dict:
     return chunk
 
 
+def render(xsl: str, identifier: str, processor) -> dict:
+    from dapytains.tei.document import Document
+
+    from .export import safe_passage
+
+    row = sample(identifier)
+    chunk = first_chunk(row)
+    collection = Collection.query.filter_by(identifier=identifier).first()
+    doc = Document(row.stored, processor=processor)
+    tree = collection.default_tree if collection is not None else None
+    passage = safe_passage(doc, chunk["start"], chunk["end"], tree)
+    executable = processor.new_xslt30_processor().compile_stylesheet(stylesheet_file=xsl)
+    node = processor.parse_xml(xml_text=etree.tostring(passage, encoding="unicode"))
+    return {"text": identifier, "ref": chunk["start"], "end": chunk["end"], "lang": row.lang or "",
+            "html": executable.transform_to_string(xdm_node=node) or ""}
+
+
+def look(kind: str, ident, identifier: str, processor) -> dict:
+    out = {"text": identifier, "css": served("css", ident if kind == "css" else None), "base": served("css"),
+           "legend": served("legend", ident if kind == "legend" else None), "base_legend": served("legend"), "changes": []}
+    if kind == "css":
+        source = default(kind) if ident == "default" else get(kind, ident).path
+        out["changes"] = styles.changes(read_text(path("css")), read_text(source))
+    if identifier:
+        out.update(render(path("html"), identifier, processor))
+    return out
+
+
 def attempt(kind: str, ident, identifier: str, processor) -> dict:
     from dapytains.tei.document import Document
 
-    from .export import Stylesheets, chunk_documents, safe_passage
+    from .export import Stylesheets, chunk_documents
     from .validation import Validator
 
+    if kind in PLAIN:
+        return look(kind, ident, identifier, processor)
     xsl = default(kind) if ident == "default" else get(kind, ident).path
+    if kind == "html":
+        return {**render(xsl, identifier, processor), "css": served("css"), "legend": served("legend")}
     row = sample(identifier)
     if kind in ("rng", "sch"):
         rng = xsl if kind == "rng" else path("rng")
         sch = xsl if kind == "sch" else path("sch")
         errors, warnings = Validator(processor, rng, sch).check(row.stored)
         return {"text": identifier, "valid": not errors, "errors": errors, "warnings": warnings}
-    if kind == "html":
-        chunk = first_chunk(row)
-        collection = Collection.query.filter_by(identifier=identifier).first()
-        doc = Document(row.stored, processor=processor)
-        tree = collection.default_tree if collection is not None else None
-        passage = safe_passage(doc, chunk["start"], chunk["end"], tree)
-        executable = processor.new_xslt30_processor().compile_stylesheet(stylesheet_file=xsl)
-        node = processor.parse_xml(xml_text=etree.tostring(passage, encoding="unicode"))
-        return {"text": identifier, "ref": chunk["start"], "end": chunk["end"], "html": executable.transform_to_string(xdm_node=node) or ""}
     found = active()
     text = xsl if kind == "text" else found.get("text", {}).get("path") or default("text")
     elastic = xsl if kind == "elastic" else found.get("elastic", {}).get("path") or default("elastic")

@@ -424,7 +424,7 @@ def assets_route():
 @blueprint.get("/assets/<kind>/<ident>")
 @admin
 def asset_route(kind, ident):
-    return Response(assets.content(kind, ident), mimetype="application/xml")
+    return Response(assets.content(kind, ident), mimetype=assets.TYPES.get(kind, "application/xml"))
 
 
 @blueprint.post("/assets/<kind>")
@@ -466,7 +466,7 @@ def use_asset_route(kind, ident):
 def try_asset_route(kind, ident):
     data = request.get_json(silent=True) or {}
     identifier = (data.get("text") or "").strip()
-    if not identifier:
+    if not identifier and kind not in assets.PLAIN:
         return message("missing: text", 400)
     try:
         with saxon_thread(), get_processor() as processor:

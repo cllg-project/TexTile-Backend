@@ -31,6 +31,8 @@ TEXT_XSL = os.path.join(ASSETS, "xslt", "tei-to-text.xsl")
 ELASTIC_XSL = os.path.join(ASSETS, "xslt", "tei-to-elastic.xsl")
 SCHXSLT = os.path.join(ASSETS, "schxslt", "pipeline-for-svrl.xsl")
 MAPPING = os.path.join(ASSETS, "elastic", "chunks.json")
+READER_CSS = os.path.join(ASSETS, "reader", "reader.css")
+CONVENTIONS = os.path.join(ASSETS, "reader", "conventions.html")
 
 ROOT_ID = os.getenv("INGEST_ROOT_ID", "root")
 ROOT_TITLE = os.getenv("INGEST_ROOT_TITLE", "Biblissima Textes")
