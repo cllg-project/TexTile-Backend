@@ -10,7 +10,7 @@ from werkzeug.utils import secure_filename
 from dapytains.app.database import db
 from dapytains.processor import get_processor, saxon_thread
 
-from . import assets, catalog, changes, config, edits, jobs, pipeline, sources, taggers
+from . import assets, catalog, changes, config, edits, jobs, lemmas, pipeline, sources, taggers
 from .models import Corpus, Job, Text
 from .preview import preview
 
@@ -150,7 +150,7 @@ def keep_route(name):
 def models_route():
     langs = sorted({row[0] for row in db.session.query(Text.lang).filter(Text.state.isnot(None), Text.lang.isnot(None)).distinct() if row[0]})
     return jsonify({"models": taggers.catalogue(), "chosen": taggers.chosen(), "languages": langs, "bases": sorted(taggers.BUILTIN),
-                    "outdated": taggers.outdated()})
+                    "outdated": taggers.outdated(), "installed": lemmas.noted()})
 
 
 @blueprint.post("/models")

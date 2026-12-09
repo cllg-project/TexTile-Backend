@@ -324,6 +324,9 @@ def worker(once, poll, lane):
     with current_app.app_context():
         db.create_all()
         click.echo(f"{now()} worker ready for {lane or 'all'} jobs, looking every {poll:g} s")
+        if lane != "main" and lemmas.available():
+            found = lemmas.note_packages()
+            click.echo(f"{now()} lemmas with " + (", ".join(f"{name} {value}" for name, value in found.items()) or "no pie-extended found"))
         jobs.work(poll=poll, once=once, lane=lane, listener=listener, told=told)
 
 

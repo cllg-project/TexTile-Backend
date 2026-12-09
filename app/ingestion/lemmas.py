@@ -12,6 +12,16 @@ from typing import Callable, Dict, Iterable, List, Optional, Tuple
 from . import config
 
 WORKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lemma_worker.py")
+TOOLS = ("pie-extended", "papie", "torch", "ikelos", "grecy", "spacy")
+PROBE = """import json, sys
+from importlib.metadata import PackageNotFoundError, version
+found = {}
+for name in sys.argv[1:]:
+    try:
+        found[name] = version(name)
+    except PackageNotFoundError:
+        pass
+print(json.dumps(found))"""
 
 
 class LemmaError(Exception):
@@ -145,6 +155,35 @@ def read_results(path: str) -> int:
 
 def available() -> bool:
     return bool(config.lemma_python())
+
+
+def probe() -> Dict[str, str]:
+    if not available():
+        return {}
+    try:
+        done = subprocess.run([config.lemma_python(), "-c", PROBE, *TOOLS], capture_output=True, text=True, timeout=120, check=True)
+        return json.loads(done.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return {}
+
+
+def note_packages() -> Dict[str, str]:
+    found = probe()
+    target = config.path("lemmas.json")
+    if found:
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target + ".part", "w", encoding="utf-8") as out:
+            json.dump({"packages": found, "at": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())}, out)
+        os.replace(target + ".part", target)
+    return found
+
+
+def noted() -> dict:
+    try:
+        with open(config.path("lemmas.json"), encoding="utf-8") as handle:
+            return json.load(handle)
+    except (OSError, ValueError):
+        return {}
 
 
 def run(tasks: Dict[str, Dict[str, str]], progress: Optional[Callable[[int, int], None]] = None, shard: int = 200,
