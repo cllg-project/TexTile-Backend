@@ -3,10 +3,10 @@ from datetime import datetime, timezone
 from typing import List, Optional
 
 from dapytains.app.database import db
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, Response, jsonify, request
 
 from ..search_routes import hierarchy
-from . import changes, config, counts
+from . import assets, changes, config, counts
 from .models import Corpus, SiteEntry
 from .routes import admin, message
 from .texts import ORDER, parents_of, path_of, shape
@@ -186,3 +186,19 @@ def save_news_route():
         return message(str(error), 400)
     keep("news", items)
     return jsonify({"items": newest(items)})
+
+
+def fresh(response, asked: Optional[str] = None, current: str = ""):
+    response.headers["Cache-Control"] = "public, max-age=31536000, immutable" if current and asked == current else "no-cache"
+    response.add_etag()
+    return response.make_conditional(request)
+
+
+@blueprint.get("/reader")
+def reader_route():
+    return fresh(jsonify({"css": assets.version("css"), "xsl": assets.version("html"), "conventions": assets.public("legend")}))
+
+
+@blueprint.get("/reader.css")
+def reader_css_route():
+    return fresh(Response(assets.public("css"), mimetype="text/css"), request.args.get("v"), assets.version("css"))

@@ -117,6 +117,11 @@ def tag(kind: str) -> str:
     return (item.get("sha") or "")[:12] if item else ""
 
 
+def version(kind: str) -> str:
+    source = path(kind)
+    return (active().get(kind, {}).get("sha") or sha_of(source))[:8] if os.path.isfile(source) else ""
+
+
 def read_text(source: str) -> str:
     with open(source, encoding="utf-8-sig") as handle:
         return handle.read()
@@ -137,6 +142,13 @@ def compiled(kind: str, source: str) -> str:
 def served(kind: str, ident=None) -> str:
     source = path(kind) if ident is None else default(kind) if ident == "default" else get(kind, ident).path
     return compiled(kind, source) if os.path.isfile(source) else ""
+
+
+def public(kind: str) -> str:
+    try:
+        return served(kind)
+    except AssetError:
+        return served(kind, "default")
 
 
 def save_pointer() -> None:
