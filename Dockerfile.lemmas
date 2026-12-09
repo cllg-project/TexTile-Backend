@@ -16,7 +16,7 @@ RUN python -m venv /opt/pie \
     && /opt/pie/bin/pip install --no-cache-dir --extra-index-url "https://download.pytorch.org/whl/${TORCH_BUILD}" \
        "torch==${TORCH_VERSION}+${TORCH_BUILD}"
 
-ARG PIE_EXTENDED_VERSION=2.0.1
+ARG PIE_EXTENDED_VERSION=2.1.0
 ARG GRECY_PIPELINES="grc_perseus_sm grc_proiel_sm grc_perseus_trf"
 RUN /opt/pie/bin/pip install --no-cache-dir --extra-index-url "https://download.pytorch.org/whl/${TORCH_BUILD}" \
        "torch==${TORCH_VERSION}+${TORCH_BUILD}" "pie-extended[grecy,soter]==${PIE_EXTENDED_VERSION}" \
