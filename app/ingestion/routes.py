@@ -227,9 +227,23 @@ def lemmas_route():
 @blueprint.get("/jobs")
 @admin
 def jobs_route():
-    limit = min(200, max(1, request.args.get("limit", 20, type=int)))
-    rows = Job.query.order_by(Job.id.desc()).limit(limit).all()
-    return jsonify({"jobs": [row.json() for row in rows]})
+    size = min(200, max(1, request.args.get("size", request.args.get("limit", 20, type=int), type=int)))
+    statuses = [item for item in (request.args.get("status") or "").split(",") if item in jobs.STATUSES]
+    return jsonify(jobs.listing(job_id=request.args.get("id", type=int), corpus=request.args.get("corpus") or None,
+                                action=request.args.get("action") or None, statuses=statuses,
+                                page=max(1, request.args.get("page", 1, type=int)), size=size,
+                                oldest=request.args.get("order") == "oldest"))
+
+
+@blueprint.post("/jobs/<int:job_id>/cancel")
+@admin
+def cancel_job_route(job_id):
+    job = db.session.get(Job, job_id)
+    if job is None:
+        return message("unknown job", 404)
+    if not jobs.cancel(job_id):
+        return message("this job is no longer waiting", 409)
+    return jsonify(db.session.get(Job, job_id).json())
 
 
 @blueprint.get("/jobs/<int:job_id>")

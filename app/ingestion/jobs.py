@@ -3,7 +3,7 @@ import os
 import time
 import traceback
 from contextlib import contextmanager
-from typing import Optional
+from typing import List, Optional
 
 from dapytains.app.database import db
 from sqlalchemy.exc import SQLAlchemyError
@@ -13,6 +13,7 @@ from .models import Job, now
 
 
 ACTIONS = ("run", "check", "index", "lemmas", "remove", "refresh")
+STATUSES = ("queued", "running", "done", "failed", "cancelled")
 NO_BANNER = ("check", "refresh", "lemmas")
 LANES = ("main", "lemmas")
 
@@ -151,9 +152,12 @@ def execute(job: Job, listener=None) -> Job:
     lane = lane_of(job.action)
     with lock(lane):
         close_stale(lane)
-        job = db.session.get(Job, job_id)
-        job.status, job.started, job.error = "running", now(), None
+        claimed = Job.query.filter_by(id=job_id, status="queued").update(
+            {"status": "running", "started": now(), "error": None}, synchronize_session=False)
         db.session.commit()
+        job = db.session.get(Job, job_id)
+        if not claimed:
+            return job
         try:
             report = run_action(job, callback)
             failure = "; ".join(report.get("errors") or []) or None
@@ -177,6 +181,28 @@ def execute(job: Job, listener=None) -> Job:
             job.report = {**(job.report or {}), "queued": queued}
             db.session.commit()
     return job
+
+
+def cancel(job_id: int) -> bool:
+    done = Job.query.filter_by(id=job_id, status="queued").update({"status": "cancelled", "finished": now()}, synchronize_session=False)
+    db.session.commit()
+    return bool(done)
+
+
+def listing(job_id: Optional[int] = None, corpus: Optional[str] = None, action: Optional[str] = None,
+            statuses: Optional[List[str]] = None, page: int = 1, size: int = 20, oldest: bool = False) -> dict:
+    query = Job.query
+    if job_id is not None:
+        query = query.filter(Job.id == job_id)
+    if corpus:
+        query = query.filter(Job.corpus == corpus)
+    if action:
+        query = query.filter(Job.action == action)
+    if statuses:
+        query = query.filter(Job.status.in_(statuses))
+    total = query.count()
+    rows = query.order_by(Job.id.asc() if oldest else Job.id.desc()).offset((page - 1) * size).limit(size).all()
+    return {"jobs": [row.json() for row in rows], "total": total, "page": page, "size": size}
 
 
 def waiting(lane: Optional[str] = None):
