@@ -29,6 +29,7 @@ from typing import Iterable, Optional
 from dapytains.tei.document import get_xpath_proc
 
 SEP = "¦"
+GAP = "[\u2026]"
 DEFAULT_TARGET = {"words": 1500, "lines": 120}
 MIN_RATIO, MAX_RATIO = 0.5, 1.6
 MANDATORY = 10            # cut_strength_after of a cut forced by a hard unit
@@ -131,6 +132,8 @@ def genre(text) -> tuple:
 # One evaluation per leaf. $c is the content of the leaf: the leaf itself, or, for an empty milestone
 # (<lb/>, <cb/>, <milestone/>), the siblings that follow it up to the next leaf.
 _NOISE = "self::pb or self::cb or self::lb or self::milestone"
+_OUTLINE = ("normalize-space(string-join(({x})/descendant-or-self::node()[not(ancestor-or-self::note)][self::text() or self::gap]"
+            " ! (if (self::gap) then '{gap}' else string(.)), ''))")
 _FEATURES = """
 let $c := {content}
 return string-join((
@@ -148,10 +151,10 @@ return string-join((
       or matches(string(ancestor::lg[1]/@type), '{chorus}', 'i')) then '1' else '0',
   string(($c/descendant-or-self::l)[1]/@part),
   string(($c/descendant-or-self::l)[last()]/@part),
-  string-join(subsequence(tokenize(normalize-space(string-join($c ! string(.), ' ')), '\\s+'), 1, 8), ' '),
+  string-join(subsequence(tokenize({outline}, '\\s+'), 1, 8), ' '),
   let $t := normalize-space(string-join($c ! string(.), ' ')) return substring($t, max((1, string-length($t) - 3)))
 ), '{sep}')
-""".replace("{noise}", _NOISE).replace("{chorus}", CHORUS).replace("{sep}", SEP)
+""".replace("{noise}", _NOISE).replace("{chorus}", CHORUS).replace("{sep}", SEP).replace("{outline}", _OUTLINE.format(x="$c", gap=GAP))
 _PLAIN = _FEATURES.replace("{content}", ".")
 _MILESTONE_NEXT = _FEATURES.replace("{content}", "following-sibling::node()[. << $next]")
 _MILESTONE_LAST = _FEATURES.replace("{content}", "following-sibling::node()")
@@ -438,7 +441,7 @@ def describe(text, a: Analysis, tree: str, ranges: list) -> list:
         prev = a.leaves[lo - 1] if lo else None
         mid = bool(first.sp) and prev is not None and prev.sp == first.sp
         chunks.append(Chunk(start=first.ref, end=a.leaves[hi - 1].ref, size=size, unit=a.unit,
-                            title=_title(xp, cs, first, prev), speaker_at_start=first.speaker or None,
+                            title=" ".join(_title(xp, cs, first, prev).split()), speaker_at_start=first.speaker or None,
                             starts_mid_speech=mid, cut_strength_after=a.strength[hi] if hi < n else None,
                             warnings=warnings))
     return chunks
@@ -447,19 +450,20 @@ def describe(text, a: Analysis, tree: str, ranges: list) -> list:
 def _title(xp, cs, first: Leaf, prev: Optional[Leaf]) -> str:
     """<head> that opens here, else a card / argument, else the first words."""
     node = cs.resolve_node(first.ref)
+    outline = _OUTLINE.format(x=".", gap=GAP)
     if node is not None:
         xp.set_context(xdm_item=node)
         new_heads = first.heads - (prev.heads if prev else frozenset())
         got = xp.evaluate(
             "(descendant-or-self::head | ancestor-or-self::*/preceding-sibling::*[not(" + _NOISE + ")][1]/self::head)"
-            " ! (generate-id(.) || '" + SEP + "' || normalize-space(.))") or []
+            " ! (generate-id(.) || '" + SEP + "' || " + outline + ")") or []
         for item in got:
             gid, _, txt = item.string_value.partition(SEP)
             if gid in new_heads and txt:
                 return txt
         for expr in ("(descendant-or-self::milestone[@unit='card'] | ancestor-or-self::*/preceding-sibling::*[not(self::pb or self::cb or self::lb)][1]"
-                     "/self::milestone[@unit='card'])[1] ! (normalize-space(.)[. != ''], @n)[1]",
-                     "(descendant-or-self::argument)[1] ! normalize-space(.)"):
+                     "/self::milestone[@unit='card'])[1] ! (" + outline + "[. != ''], @n)[1]",
+                     "(descendant-or-self::argument)[1] ! " + outline):
             r = xp.evaluate_single(expr)
             if r is not None and r.string_value:
                 return r.string_value

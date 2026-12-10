@@ -43,7 +43,7 @@ KINDS = ("internal", "partner", "external")
 LANGS = {"la": "lat"}
 EDITION_LANGS = {"grc", "lat", "fro", "frm", "fra", "eng", "deu", "ita", "spa", "oci", "dum", "ara", "heb", "syc", "cop"}
 CTS_LANGS = {"greekLit": "grc", "latinLit": "lat"}
-OUTPUT_VERSION = "1"
+OUTPUT_VERSION = "2"
 UPLOAD = "upload"
 
 

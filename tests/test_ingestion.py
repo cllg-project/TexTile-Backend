@@ -400,7 +400,7 @@ def test_a_check_sees_pages_and_documents_that_are_behind(ingest, monkeypatch):
     ingest.es.down = False
     run("a")
     assert check("a")["current"] is True
-    monkeypatch.setattr(config, "OUTPUT_VERSION", "2")
+    monkeypatch.setattr(config, "OUTPUT_VERSION", str(int(config.OUTPUT_VERSION) + 1))
     report = check("a")
     assert report["outdated"] == 2 and report["unindexed"] == 0 and report["texts"]["unchanged"] == 2
     assert report["current"] is False
