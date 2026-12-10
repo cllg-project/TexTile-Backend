@@ -708,11 +708,13 @@ def uploaded(corpus: Corpus) -> Optional[dict]:
 
 
 def summary(corpus: Corpus) -> dict:
-    counts = Counter(row.status for row in Text.query.filter_by(corpus_id=corpus.id))
-    live = Text.query.filter(Text.corpus_id == corpus.id, Text.state.isnot(None))
-    chunked = live.filter(Text.derived.isnot(None))
-    indexed = chunked.filter(Text.indexed == Text.derived).count()
+    rows = db.session.query(Text.status, Text.state, Text.derived, Text.indexed, Text.lemmas, Text.models, Text.lang).filter(
+        Text.corpus_id == corpus.id).all()
+    counts = Counter(row.status for row in rows)
+    live = [row for row in rows if row.state is not None]
+    chunked = [row for row in live if row.derived is not None]
+    indexed = sum(1 for row in chunked if row.indexed == row.derived)
     keys, old = taggers.keys_for(corpus), taggers.keys_for(corpus, legacy=True)
     tagged = sum(1 for row in chunked if row.lemmas == taggers.stamp(row.derived, taggers.text_keys(row, keys, old)))
-    return {**corpus.json(), "texts": dict(counts), "live": live.count(), "chunked": chunked.count(), "indexed": indexed,
-            "lemmatised": tagged, "outdated_lemmas": taggers.waiting(corpus), "check": last_check(corpus), "zip": uploaded(corpus)}
+    return {**corpus.json(), "texts": dict(counts), "live": len(live), "chunked": len(chunked), "indexed": indexed,
+            "lemmatised": tagged, "outdated_lemmas": taggers.waiting(corpus, chunked), "check": last_check(corpus), "zip": uploaded(corpus)}

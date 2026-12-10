@@ -265,14 +265,18 @@ def runs(sigs: Optional[Iterable[str]] = None) -> List[dict]:
     return [found[sig].json() for sig in sigs if sig in found]
 
 
-def outdated(corpus: Optional[Corpus] = None) -> List[dict]:
+def outdated(corpus: Optional[Corpus] = None, rows: Optional[list] = None) -> List[dict]:
     corpora = [corpus] if corpus is not None else Corpus.query.order_by(Corpus.rank, Corpus.id).all()
     found = []
     for item in corpora:
         current, old, kept = keys_for(item), keys_for(item, legacy=True), item.kept or {}
         counts: Dict[str, Counter] = {}
-        rows = Text.query.filter(Text.corpus_id == item.id, Text.state.isnot(None), Text.derived.isnot(None), Text.lemmas.isnot(None))
-        for row in rows:
+        given = rows if rows is not None and corpus is not None else db.session.query(
+            Text.state, Text.derived, Text.lemmas, Text.models, Text.lang).filter(
+            Text.corpus_id == item.id, Text.state.isnot(None), Text.derived.isnot(None), Text.lemmas.isnot(None))
+        for row in given:
+            if row.state is None or row.derived is None or row.lemmas is None:
+                continue
             have = text_keys(row, current, old)
             if row.lemmas != stamp(row.derived, have):
                 continue
@@ -285,8 +289,8 @@ def outdated(corpus: Optional[Corpus] = None) -> List[dict]:
     return found
 
 
-def waiting(corpus: Optional[Corpus] = None) -> int:
-    return sum(item["texts"] for item in outdated(corpus) if not item["kept"])
+def waiting(corpus: Optional[Corpus] = None, rows: Optional[list] = None) -> int:
+    return sum(item["texts"] for item in outdated(corpus, rows) if not item["kept"])
 
 
 def keep(corpus: Corpus, langs: Optional[Iterable[str]] = None) -> Dict[str, str]:
