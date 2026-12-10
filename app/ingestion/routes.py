@@ -235,6 +235,12 @@ def jobs_route():
                                 oldest=request.args.get("order") == "oldest"))
 
 
+@blueprint.get("/jobs/stats")
+@admin
+def job_stats_route():
+    return jsonify(jobs.stats())
+
+
 @blueprint.post("/jobs/<int:job_id>/cancel")
 @admin
 def cancel_job_route(job_id):

@@ -1,11 +1,15 @@
 import fcntl
+import json
 import os
 import time
 import traceback
+from collections import defaultdict
 from contextlib import contextmanager
-from typing import List, Optional
+from statistics import median
+from typing import Dict, List, Optional
 
 from dapytains.app.database import db
+from sqlalchemy import func
 from sqlalchemy.exc import SQLAlchemyError
 
 from . import config, pipeline
@@ -203,6 +207,61 @@ def listing(job_id: Optional[int] = None, corpus: Optional[str] = None, action: 
     total = query.count()
     rows = query.order_by(Job.id.asc() if oldest else Job.id.desc()).offset((page - 1) * size).limit(size).all()
     return {"jobs": [row.json() for row in rows], "total": total, "page": page, "size": size}
+
+
+def spread(values: List[int]) -> dict:
+    if not values:
+        return {"average": None, "median": None, "longest": None}
+    return {"average": round(sum(values) / len(values)), "median": round(median(values)), "longest": max(values)}
+
+
+def stats(steps_of: int = 20) -> dict:
+    rows = db.session.query(Job.id, Job.corpus, Job.action, Job.status, Job.created, Job.started, Job.finished).all()
+    groups: Dict[tuple, dict] = defaultdict(lambda: {"jobs": 0, "statuses": defaultdict(int), "took": [], "waits": [], "last": None})
+    months: Dict[str, dict] = defaultdict(lambda: {"jobs": 0, "failed": 0})
+    for row in rows:
+        for key in ((row.corpus or "", row.action), (row.corpus or "", ""), ("", row.action), ("", "")):
+            group = groups[key]
+            group["jobs"] += 1
+            group["statuses"][row.status] += 1
+            if row.status == "done" and row.started and row.finished:
+                group["took"].append(max(0, int((row.finished - row.started).total_seconds())))
+            if row.started and row.created:
+                group["waits"].append(max(0, int((row.started - row.created).total_seconds())))
+            seen = row.finished or row.started or row.created
+            if seen and (group["last"] is None or seen > group["last"]):
+                group["last"] = seen
+        if row.created:
+            month = months[row.created.strftime("%Y-%m")]
+            month["jobs"] += 1
+            month["failed"] += int(row.status == "failed")
+
+    def shown(group: dict) -> dict:
+        took = group["took"]
+        return {"jobs": group["jobs"], **{name: group["statuses"].get(name, 0) for name in STATUSES}, **spread(took),
+                "busy": sum(took), "wait": round(sum(group["waits"]) / len(group["waits"])) if group["waits"] else None,
+                "last": group["last"].isoformat() if group["last"] else None}
+
+    corpora = sorted({key[0] for key in groups if key[0]})
+    steps = {}
+    for name in corpora:
+        found = db.session.query(func.json_extract(Job.report, "$.seconds")).filter(
+            Job.corpus == name, Job.action == "run", Job.status == "done").order_by(Job.id.desc()).limit(steps_of).all()
+        spent: Dict[str, List[int]] = defaultdict(list)
+        for (seconds,) in found:
+            for step, value in (json.loads(seconds) if seconds else {}).items():
+                if isinstance(value, (int, float)):
+                    spent[step].append(value)
+        if spent:
+            steps[name] = {step: round(sum(values) / len(values)) for step, values in spent.items()}
+    return {
+        "total": shown(groups[("", "")]),
+        "corpora": [{"corpus": name, **shown(groups[(name, "")]),
+                     "actions": {action: shown(groups[(name, action)]) for action in ACTIONS if (name, action) in groups},
+                     "steps": steps.get(name, {})} for name in corpora],
+        "actions": [{"action": action, **shown(groups[("", action)])} for action in ACTIONS if ("", action) in groups],
+        "months": [{"month": key, **value} for key, value in sorted(months.items())[-12:]],
+    }
 
 
 def waiting(lane: Optional[str] = None):
