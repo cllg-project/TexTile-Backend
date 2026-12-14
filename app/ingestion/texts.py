@@ -1326,14 +1326,19 @@ def spread(scope: str, mode: str, wanted: str) -> List[tuple]:
     query = spread_query(scope, mode, wanted)
     if not single and es.count(index=config.CHUNKS_INDEX, body={"query": query})["count"] > SPREAD_MAX_CHUNKS:
         return []
+    sizes: Dict[str, int] = {}
     if single:
         body = {"query": {"bool": {"filter": scope_filter(scope)}},
-                "_source": ["text_urn", "passages.parent_refs", "chunk.index", "chunk.start", "chunk.end"]}
+                "_source": ["text_urn", "passages.parent_refs", "passages.text", "chunk.index", "chunk.start", "chunk.end"]}
         for hit in scroll(es, body, page=200):
             source = hit["_source"]
             for leaf in source.get("passages") or []:
                 key, label = split_of(scope, source, leaf.get("parent_refs") or [])
                 counts.setdefault(key, [label, 0])
+                sizes[key] = sizes.get(key, 0) + len(TOKEN.findall(leaf.get("text") or ""))
+    else:
+        from .counts import census
+        sizes = census()
     fields = ["text_urn", "text_title", "lang", "chunk.index", "chunk.start", "chunk.end"]
     if lemma:
         fields += ["annotations.lemma"] + (["annotations.ref", "passages.ref", "passages.parent_refs"] if single else [])
@@ -1364,25 +1369,26 @@ def spread(scope: str, mode: str, wanted: str) -> List[tuple]:
             if hits:
                 key, label = split_of(scope, source, leaf.get("parent_refs") or [])
                 counts.setdefault(key, [label, 0])[1] += hits
-    rows = [(key, label, n) for key, (label, n) in counts.items()]
+    rows = [(key, label, n, sizes.get(key) or 0) for key, (label, n) in counts.items()]
     if len(rows) > SPLIT and not single:
         rows.sort(key=lambda row: -row[2])
-        rest = sum(row[2] for row in rows[SPLIT - 1:])
-        rows = rows[:SPLIT - 1] + [("*", "…", rest)]
+        rest = rows[SPLIT - 1:]
+        rows = rows[:SPLIT - 1] + [("*", "\u2026", sum(row[2] for row in rest), sum(row[3] for row in rest))]
     elif len(rows) > SPLIT * 2:
         size = -(-len(rows) // SPLIT)
-        rows = [(group[0][0], f"{group[0][1]} – {group[-1][1]}", sum(row[2] for row in group))
+        rows = [(group[0][0], f"{group[0][1]} \u2013 {group[-1][1]}", sum(row[2] for row in group), sum(row[3] for row in group))
                 for group in (rows[at:at + size] for at in range(0, len(rows), size))]
     return rows
 
 
 def spread_name(scope: str, mode: str, q: str) -> str:
-    return tasks.named("spread", config.CHUNKS_INDEX, scope, mode, norm(q), generation())
+    return tasks.named("spread", config.CHUNKS_INDEX, scope, mode, norm(q), generation(), "sizes")
 
 
 def spread_now(name: str, scope: str, mode: str, q: str) -> dict:
     rows = spread(scope, mode, q)
-    found = {"dist": [row[2] for row in rows], "sections": [{"key": row[0], "label": row[1], "short": row[1]} for row in rows]}
+    found = {"dist": [row[2] for row in rows], "sizes": [row[3] for row in rows],
+             "sections": [{"key": row[0], "label": row[1], "short": row[1]} for row in rows]}
     tasks.write(name, {"value": found, "created": time.time()})
     return found
 
