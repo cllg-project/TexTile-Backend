@@ -271,4 +271,7 @@ def change_document_route(app: Flask, media_transformer: Transformer):
         end = request.args.get("end")
         tree = request.args.get("tree")
         media = request.args.get("mediaType")
+        from .ingestion.texts import TSV_TYPES, tokens_response
+        if (media or "").lower() in TSV_TYPES:
+            return tokens_response(resource, ref, start, end)
         return custom_document_view(resource, ref, start, end, tree, media=media, transformer=media_transformer)

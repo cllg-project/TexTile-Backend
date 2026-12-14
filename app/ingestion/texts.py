@@ -1208,6 +1208,82 @@ def read_route():
     })
 
 
+TSV_TYPES = ("text/tab-separated-values", "tsv")
+
+
+def tsv_cell(value) -> str:
+    return " ".join(str(value or "").split())
+
+
+def inside(wanted: str, leaf: tuple) -> bool:
+    return leaf[0] == wanted or wanted in leaf[1]
+
+
+def picked_refs(es, urn: str, ref: str = "", start: str = "", end: str = "") -> Optional[List[str]]:
+    body = {"query": {"bool": {"filter": [{"term": {"text_urn": urn}}]}}, "_source": ["passages.ref", "passages.parent_refs"]}
+    leaves = [(leaf.get("ref") or "", leaf.get("parent_refs") or []) for hit in scroll(es, body, page=200)
+              for leaf in hit["_source"].get("passages") or []]
+    if not leaves:
+        return None
+    if ref:
+        return [leaf[0] for leaf in leaves if inside(ref, leaf)]
+    if start and end:
+        first = next((at for at, leaf in enumerate(leaves) if inside(start, leaf)), None)
+        last = next((at for at in range(len(leaves) - 1, -1, -1) if inside(end, leaves[at])), None)
+        if first is None or last is None or last < first:
+            return []
+        return [leaf[0] for leaf in leaves[first:last + 1]]
+    return [leaf[0] for leaf in leaves]
+
+
+def token_rows(es, urn: str, refs: List[str], whole: bool) -> Iterator[list]:
+    wanted = set(refs)
+    query = [{"term": {"text_urn": urn}}]
+    if not whole:
+        query.append({"nested": {"path": "passages", "query": {"terms": {"passages.ref": sorted(wanted)}}}})
+    body = {"query": {"bool": {"filter": query}}, "_source": ["passages.ref", "passages.text", "annotations"]}
+    for hit in scroll(es, body, page=50):
+        source = hit["_source"]
+        notes = source.get("annotations") or []
+        if notes:
+            for item in notes:
+                if whole or item.get("ref") in wanted:
+                    yield [item.get("form"), item.get("lemma"), item.get("pos"), item.get("ref")]
+            continue
+        for leaf in source.get("passages") or []:
+            if whole or leaf.get("ref") in wanted:
+                for word in TOKEN.findall(leaf.get("text") or ""):
+                    yield [word, "", "", leaf.get("ref")]
+
+
+def tokens_response(urn: str, ref: str = "", start: str = "", end: str = ""):
+    if not urn:
+        return jsonify({"message": "Resource parameter was not provided"}), 400
+    if ref and (start or end):
+        return jsonify({"message": "You cannot provide a ref parameter as well as start or end"}), 400
+    if bool(start) != bool(end):
+        return jsonify({"message": "Range is missing one of its parameters (start or end)"}), 400
+    es = indexer.client()
+    try:
+        refs = picked_refs(es, urn, ref, start, end)
+    except Exception as error:
+        return failed(error)
+    if refs is None:
+        return jsonify({"message": f"Unknown resource `{urn}`"}), 404
+    if not refs:
+        return jsonify({"message": "Unknown reference in the requested tree."}), 404
+    whole = not (ref or start)
+    name = re.sub(r"[^\w.-]+", "_", urn.split(":")[-1] or "text") + ("" if whole else "_" + re.sub(r"[^\w.-]+", "_", ref or f"{start}-{end}"))
+
+    def lines() -> Iterator[str]:
+        yield "form\tlemma\tpos\tref\n"
+        for row in token_rows(es, urn, refs, whole):
+            yield "\t".join(tsv_cell(value) for value in row) + "\n"
+
+    return Response(stream_with_context(lines()), mimetype="text/tab-separated-values",
+                    headers={"Content-Disposition": f'attachment; filename="{name}.tsv"'})
+
+
 TOP = 50
 SPLIT = 30
 SPREAD_MAX_CHUNKS = int(os.getenv("STATS_SPREAD_MAX_CHUNKS", "3000"))

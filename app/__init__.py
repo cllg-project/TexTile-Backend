@@ -85,7 +85,7 @@ from .ingestion import init_app as init_ingestion
 init_ingestion(app)
 add_search_routes(app)
 change_document_route(app, media_transformer)
-change_collection_route(app, media_types=sorted(list(media_transformer.supported_media_types)))
+change_collection_route(app, media_types=sorted(list(media_transformer.supported_media_types) + ["text/tab-separated-values"]))
 
 from .cache import add_browser_cache
 add_browser_cache(app)
