@@ -150,6 +150,42 @@ def lemma_keys(con: sqlite3.Connection, q: str) -> List[str]:
     return [row[0] for row in con.execute("SELECT name FROM lemmas WHERE base = ? ORDER BY n DESC, rowid", (folded,))]
 
 
+def stop_keys(words) -> set:
+    out = set()
+    for word in words:
+        out.add(texts.norm(word))
+        out.add(texts.lemma_key(word, True))
+    return out
+
+
+def unstopped(found: dict, stop: set, size: int) -> dict:
+    lemma_top, token_top, dropped = [], [], {"lemmas": 0, "tokens": 0}
+    try:
+        con = connect(found["name"])
+        try:
+            for key, base, n, item, forms in con.execute("SELECT name, base, n, item, forms FROM lemmas ORDER BY n DESC"):
+                if len(lemma_top) >= size:
+                    break
+                if key in stop or base in stop:
+                    dropped["lemmas"] += 1
+                    continue
+                lemma_top.append({"item": item, "n": n, "forms": [{"item": form, "n": count} for form, count in json.loads(forms)[:6]]})
+            for key, n, item in con.execute("SELECT name, n, item FROM forms ORDER BY n DESC"):
+                if len(token_top) >= size:
+                    break
+                if key in stop:
+                    dropped["tokens"] += 1
+                    continue
+                token_top.append({"item": item, "n": n})
+        finally:
+            con.close()
+    except sqlite3.Error:
+        lemma_top = [item for item in found["lemmaTop"] if texts.lemma_key(item["item"], True) not in stop and texts.norm(item["item"]) not in stop]
+        token_top = [item for item in found["tokenTop"] if texts.norm(item["item"]) not in stop]
+        dropped = {"lemmas": len(found["lemmaTop"]) - len(lemma_top), "tokens": len(found["tokenTop"]) - len(token_top)}
+    return {"lemmaTop": lemma_top, "tokenTop": token_top, "stopped": dropped}
+
+
 def lookup(name: str, mode: str, q: str, tokens: int) -> dict:
     lemma = mode == "lemma"
     table = "lemmas" if lemma else "forms"

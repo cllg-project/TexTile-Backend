@@ -1,6 +1,7 @@
 import hmac
 import os
 import tempfile
+from collections import Counter
 from functools import wraps
 from typing import Optional
 
@@ -10,7 +11,7 @@ from werkzeug.utils import secure_filename
 from dapytains.app.database import db
 from dapytains.processor import get_processor, saxon_thread
 
-from . import assets, catalog, changes, config, edits, jobs, lemmas, pipeline, sources, taggers
+from . import assets, catalog, changes, config, edits, jobs, lemmas, pipeline, sources, stopwords, taggers
 from .models import Corpus, Job, Text
 from .preview import preview
 
@@ -512,6 +513,42 @@ def chunks_route():
     if row is None or row.chunks is None:
         return message(f"No chunk known for `{resource}`", 404)
     return jsonify({"resource": resource, "lang": row.lang, "total": len(row.chunks), "chunks": row.chunks})
+
+
+def corpus_langs() -> list:
+    from .texts import shape
+
+    return [lang for lang, _ in Counter(lang for lang in shape().text_langs.values() if lang).most_common()]
+
+
+@blueprint.get("/stopwords")
+@admin
+def stopwords_route():
+    return jsonify(stopwords.listing(corpus_langs()))
+
+
+@blueprint.put("/stopwords/<lang>")
+@admin
+def save_stopwords_route(lang):
+    try:
+        stopwords.save(lang, (request.get_json(silent=True) or {}).get("words"))
+    except ValueError as error:
+        return message(str(error), 400)
+    return jsonify(stopwords.listing(corpus_langs()))
+
+
+@blueprint.post("/stopwords/apply")
+@admin
+def apply_stopwords_route():
+    stopwords.apply()
+    return jsonify(stopwords.listing(corpus_langs()))
+
+
+@blueprint.post("/stopwords/discard")
+@admin
+def discard_stopwords_route():
+    stopwords.discard()
+    return jsonify(stopwords.listing(corpus_langs()))
 
 
 def add_routes(app) -> None:

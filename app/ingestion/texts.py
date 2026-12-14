@@ -18,7 +18,7 @@ from sqlalchemy import func, select
 from .. import limits
 from ..search_routes import hierarchy
 from ..search_routes.text import fold
-from . import config, counts, indexer, taggers, tasks
+from . import config, counts, indexer, stopwords, taggers, tasks
 from .export import squeeze
 from .models import Corpus, NodeSource, Text
 
@@ -1411,6 +1411,14 @@ def spread_of(scope: str, mode: str, q: str) -> dict:
     return {"spread": "pending"}
 
 
+def scope_langs(scope: str) -> Optional[set]:
+    urns = scope_texts([scope]) if scope else None
+    if urns is None:
+        return None
+    found = shape().text_langs
+    return {found.get(urn) or "" for urn in urns}
+
+
 @blueprint.get("/stats/")
 def stats_route():
     scope = (request.args.get("scope") or "").strip()
@@ -1427,6 +1435,10 @@ def stats_route():
             "chunks": found["chunks"], "texts": found["texts"], "lemmatised": round(found["tagged"] / found["chunks"], 3) if found["chunks"] else 0,
             "lemmaTop": found["lemmaTop"], "tokenTop": found["tokenTop"], "stale": bool(found.get("stale")),
         }
+        stop = stopwords.applied_for(scope_langs(scope))
+        out["stopwords"] = len(stop)
+        if stop and request.args.get("stop") != "0":
+            out.update(counts.unstopped(found, counts.stop_keys(stop), TOP))
         if q:
             look = counts.lookup(found["name"], mode, q, found["tokens"])
             if look["found"]:
