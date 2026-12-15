@@ -139,3 +139,16 @@ class Sample(db.Model):
         if full:
             out.update({"html": self.html or "", "xml": self.xml or "", "tokens": self.tokens or []})
         return out
+
+
+class Word(db.Model):
+    __tablename__ = "account_word"
+
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey("account_user.id"), nullable=False, index=True)
+    word = db.Column(db.String, nullable=False)
+    style = db.Column(db.String, nullable=False, default="bold")
+    created = db.Column(db.DateTime, default=now)
+
+    def json(self) -> dict:
+        return {"id": self.id, "word": self.word, "style": self.style, "created": stamp(self.created)}

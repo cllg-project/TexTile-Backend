@@ -8,12 +8,14 @@ from dapytains.app.database import db
 from ..ingestion.styles import clean
 from . import auth, mail, samples
 from .auth import AccountError, can, current_session, current_user, needs, signed_in
-from .models import Invite, Item, Sample, Search, Session, Shelf, User, now
+from .models import Invite, Item, Sample, Search, Session, Shelf, User, Word, now
 
 blueprint = Blueprint("accounts", __name__, url_prefix="/auth")
 KINDS = ("passage", "work", "text", "collection")
+STYLES = ("bold", "italic", "underline", "mark", "red", "blue", "green")
 MAX_SHELVES = 300
 MAX_SAMPLES = 5000
+MAX_WORDS = 500
 
 
 def site_url() -> str:
@@ -103,7 +105,7 @@ def delete_me_route():
 
 
 def remove_user(user: User) -> None:
-    for model in (Session, Item, Search, Sample, Shelf):
+    for model in (Session, Item, Search, Sample, Shelf, Word):
         model.query.filter_by(user_id=user.id).delete()
     Invite.query.filter_by(by_id=user.id).update({"by_id": None})
     db.session.delete(user)
@@ -117,7 +119,8 @@ def export_route():
     return jsonify({"user": user.json(), "items": [item.json() for item in Item.query.filter_by(user_id=user.id)],
                     "searches": [item.json() for item in Search.query.filter_by(user_id=user.id)],
                     "corpora": [item.json() for item in Shelf.query.filter_by(user_id=user.id)],
-                    "samples": [item.json() for item in Sample.query.filter_by(user_id=user.id)]})
+                    "samples": [item.json() for item in Sample.query.filter_by(user_id=user.id)],
+                    "words": [item.json() for item in Word.query.filter_by(user_id=user.id)]})
 
 
 @blueprint.get("/me/items")
@@ -325,9 +328,63 @@ def export_corpus_route(corpus_id):
     if kind not in samples.FORMATS:
         raise AccountError(f"the format is one of {', '.join(samples.FORMATS)}")
     rows = Sample.query.filter_by(corpus_id=found.id).order_by(Sample.created, Sample.id).all()
+    important = [row.word for row in Word.query.filter_by(user_id=user.id).order_by(Word.word)]
     name = "".join(char if char.isalnum() or char in "-_" else "_" for char in found.name)[:60] or "corpus"
-    return Response(samples.export(found, rows, user, kind), mimetype=samples.FORMATS[kind],
+    return Response(samples.export(found, rows, user, important, kind), mimetype=samples.FORMATS[kind],
                     headers={"Content-Disposition": f'attachment; filename="{name}.{kind}"'})
+
+
+@blueprint.get("/me/words")
+@signed_in
+def words_route():
+    rows = Word.query.filter_by(user_id=current_user().id).order_by(Word.word)
+    return jsonify({"words": [row.json() for row in rows], "styles": list(STYLES)})
+
+
+def word_style(data: dict, default: str = "bold") -> str:
+    style = text(data, "style", 20) or default
+    if style not in STYLES:
+        raise AccountError(f"the style is one of {', '.join(STYLES)}")
+    return style
+
+
+@blueprint.post("/me/words")
+@signed_in
+def add_word_route():
+    user, data = current_user(), body()
+    word = text(data, "word", 80)
+    if not word:
+        raise AccountError("the word cannot be empty")
+    found = next((row for row in Word.query.filter_by(user_id=user.id) if row.word.lower() == word.lower()), None)
+    if found is None:
+        if Word.query.filter_by(user_id=user.id).count() >= MAX_WORDS:
+            raise AccountError(f"at most {MAX_WORDS} words")
+        found = Word(user_id=user.id, word=word)
+        db.session.add(found)
+    found.style = word_style(data, found.style or "bold")
+    db.session.commit()
+    return jsonify(found.json())
+
+
+@blueprint.put("/me/words/<int:word_id>")
+@signed_in
+def save_word_route(word_id):
+    found, data = Word.query.filter_by(id=word_id, user_id=current_user().id).first(), body()
+    if found is None:
+        raise AccountError("unknown word", 404)
+    if text(data, "word", 80):
+        found.word = text(data, "word", 80)
+    found.style = word_style(data, found.style)
+    db.session.commit()
+    return jsonify(found.json())
+
+
+@blueprint.delete("/me/words/<int:word_id>")
+@signed_in
+def remove_word_route(word_id):
+    Word.query.filter_by(id=word_id, user_id=current_user().id).delete()
+    db.session.commit()
+    return jsonify({"ok": True})
 
 
 @blueprint.post("/forgot")

@@ -101,8 +101,8 @@ def pos_of(sample: Sample) -> str:
     return " ".join(row[2] or "_" for row in sample.tokens or [] if re.search(r"\w", row[0] or ""))
 
 
-def as_json(shelf: Shelf, rows: List[Sample], user: User) -> str:
-    return json.dumps({"corpus": {**shelf.json(len(rows)), "by": user.name, "exported": stamp()},
+def as_json(shelf: Shelf, rows: List[Sample], user: User, important: List[str]) -> str:
+    return json.dumps({"corpus": {**shelf.json(len(rows)), "by": user.name, "exported": stamp()}, "important": important,
                        "samples": [{**row.json(), "lemmas": lemmas_of(row), "pos": pos_of(row)} for row in rows]},
                       ensure_ascii=False, indent=2)
 
@@ -212,7 +212,7 @@ def as_xml(shelf: Shelf, rows: List[Sample], user: User) -> str:
     return etree.tostring(root, encoding="unicode", pretty_print=True)
 
 
-def export(shelf: Shelf, rows: List[Sample], user: User, kind: str) -> str:
+def export(shelf: Shelf, rows: List[Sample], user: User, important: List[str], kind: str) -> str:
     if kind == "xml":
         return '<?xml version="1.0" encoding="UTF-8"?>\n' + as_xml(shelf, rows, user)
     if kind == "csv":
@@ -221,4 +221,4 @@ def export(shelf: Shelf, rows: List[Sample], user: User, kind: str) -> str:
         return as_tsv(rows)
     if kind == "txt":
         return as_text(shelf, rows)
-    return as_json(shelf, rows, user)
+    return as_json(shelf, rows, user, important)
