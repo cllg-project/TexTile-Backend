@@ -1,15 +1,19 @@
 import os
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, Response, jsonify, request
+from sqlalchemy import func
 
 from dapytains.app.database import db
 
-from . import auth, mail
+from ..ingestion.styles import clean
+from . import auth, mail, samples
 from .auth import AccountError, can, current_session, current_user, needs, signed_in
-from .models import Invite, Item, Search, Session, User, now
+from .models import Invite, Item, Sample, Search, Session, Shelf, User, now
 
 blueprint = Blueprint("accounts", __name__, url_prefix="/auth")
 KINDS = ("passage", "work", "text", "collection")
+MAX_SHELVES = 300
+MAX_SAMPLES = 5000
 
 
 def site_url() -> str:
@@ -99,7 +103,7 @@ def delete_me_route():
 
 
 def remove_user(user: User) -> None:
-    for model in (Session, Item, Search):
+    for model in (Session, Item, Search, Sample, Shelf):
         model.query.filter_by(user_id=user.id).delete()
     Invite.query.filter_by(by_id=user.id).update({"by_id": None})
     db.session.delete(user)
@@ -111,7 +115,9 @@ def remove_user(user: User) -> None:
 def export_route():
     user = current_user()
     return jsonify({"user": user.json(), "items": [item.json() for item in Item.query.filter_by(user_id=user.id)],
-                    "searches": [item.json() for item in Search.query.filter_by(user_id=user.id)]})
+                    "searches": [item.json() for item in Search.query.filter_by(user_id=user.id)],
+                    "corpora": [item.json() for item in Shelf.query.filter_by(user_id=user.id)],
+                    "samples": [item.json() for item in Sample.query.filter_by(user_id=user.id)]})
 
 
 @blueprint.get("/me/items")
@@ -175,6 +181,153 @@ def remove_search_route(search_id):
     Search.query.filter_by(id=search_id, user_id=current_user().id).delete()
     db.session.commit()
     return jsonify({"ok": True})
+
+
+def shelf_of(corpus_id: int) -> Shelf:
+    found = Shelf.query.filter_by(id=corpus_id, user_id=current_user().id).first()
+    if found is None:
+        raise AccountError("unknown corpus", 404)
+    return found
+
+
+def sample_of(sample_id: int) -> Sample:
+    found = Sample.query.filter_by(id=sample_id, user_id=current_user().id).first()
+    if found is None:
+        raise AccountError("unknown sample", 404)
+    return found
+
+
+def shelf_name(data: dict) -> str:
+    name = text(data, "name", 120)
+    if not name:
+        raise AccountError("the corpus needs a name")
+    return name
+
+
+def listed(row: Sample) -> dict:
+    return {**row.json(False), "html": row.html or ""}
+
+
+@blueprint.get("/me/corpora")
+@signed_in
+def corpora_route():
+    user = current_user()
+    counts = dict(db.session.query(Sample.corpus_id, func.count(Sample.id)).filter(Sample.user_id == user.id).group_by(Sample.corpus_id).all())
+    rows = Shelf.query.filter_by(user_id=user.id).order_by(Shelf.updated.desc(), Shelf.id.desc())
+    return jsonify({"corpora": [row.json(counts.get(row.id, 0)) for row in rows]})
+
+
+@blueprint.post("/me/corpora")
+@signed_in
+def add_corpus_route():
+    user, data = current_user(), body()
+    if Shelf.query.filter_by(user_id=user.id).count() >= MAX_SHELVES:
+        raise AccountError(f"at most {MAX_SHELVES} corpora")
+    found = Shelf(user_id=user.id, name=shelf_name(data), note=str(data.get("note") or "")[:2000] or None)
+    db.session.add(found)
+    db.session.commit()
+    return jsonify(found.json())
+
+
+@blueprint.get("/me/corpora/<int:corpus_id>")
+@signed_in
+def corpus_route(corpus_id):
+    found = shelf_of(corpus_id)
+    rows = Sample.query.filter_by(corpus_id=found.id).order_by(Sample.created.desc(), Sample.id.desc()).all()
+    return jsonify({"corpus": found.json(len(rows)), "samples": [listed(row) for row in rows]})
+
+
+@blueprint.put("/me/corpora/<int:corpus_id>")
+@signed_in
+def save_corpus_route(corpus_id):
+    found, data = shelf_of(corpus_id), body()
+    if "name" in data:
+        found.name = shelf_name(data)
+    if "note" in data:
+        found.note = str(data.get("note") or "")[:2000] or None
+    found.updated = now()
+    db.session.commit()
+    return jsonify(found.json(Sample.query.filter_by(corpus_id=found.id).count()))
+
+
+@blueprint.delete("/me/corpora/<int:corpus_id>")
+@signed_in
+def remove_corpus_route(corpus_id):
+    found = shelf_of(corpus_id)
+    Sample.query.filter_by(corpus_id=found.id).delete()
+    db.session.delete(found)
+    db.session.commit()
+    return jsonify({"ok": True})
+
+
+@blueprint.post("/me/corpora/<int:corpus_id>/samples")
+@signed_in
+def add_sample_route(corpus_id):
+    user, found, data = current_user(), shelf_of(corpus_id), body()
+    if Sample.query.filter_by(corpus_id=found.id).count() >= MAX_SAMPLES:
+        raise AccountError(f"at most {MAX_SAMPLES} samples in a corpus")
+    urn, ref = text(data, "text", 500), text(data, "ref", 200)
+    start, end = text(data, "start", 200), text(data, "end", 200)
+    quote = str(data.get("quote") or "").strip()[:20000]
+    if not urn or not quote:
+        raise AccountError("a sample needs a text and a quote")
+    if ref and (start or end) or bool(start) != bool(end):
+        raise AccountError("give a ref, or a start and an end")
+    try:
+        filled = samples.fill(urn, ref, start, end, quote)
+    except samples.SampleError as error:
+        raise AccountError(str(error), 404)
+    except Exception as error:
+        raise AccountError(f"the text cannot be read now: {type(error).__name__}", 503)
+    row = Sample(corpus_id=found.id, user_id=user.id, text=urn, ref=ref or (f"{start}-{end}" if start != end else start) or None, quote=quote,
+                 html=clean(str(data.get("html") or "")[:200000], samples.HTML_TAGS, samples.HTML_ATTRIBUTES, data=True) or None,
+                 comment=str(data.get("comment") or "")[:5000] or None, origin=text(data, "origin", 20) or None, **filled)
+    found.updated = now()
+    db.session.add(row)
+    db.session.commit()
+    return jsonify(listed(row))
+
+
+@blueprint.get("/me/samples/<int:sample_id>")
+@signed_in
+def sample_route(sample_id):
+    return jsonify(sample_of(sample_id).json())
+
+
+@blueprint.put("/me/samples/<int:sample_id>")
+@signed_in
+def save_sample_route(sample_id):
+    row, data = sample_of(sample_id), body()
+    if "comment" in data:
+        row.comment = str(data.get("comment") or "")[:5000] or None
+    if data.get("corpus"):
+        try:
+            row.corpus_id = shelf_of(int(data["corpus"])).id
+        except (TypeError, ValueError):
+            raise AccountError("unknown corpus", 404)
+    db.session.commit()
+    return jsonify(listed(row))
+
+
+@blueprint.delete("/me/samples/<int:sample_id>")
+@signed_in
+def remove_sample_route(sample_id):
+    db.session.delete(sample_of(sample_id))
+    db.session.commit()
+    return jsonify({"ok": True})
+
+
+@blueprint.get("/me/corpora/<int:corpus_id>/export")
+@signed_in
+def export_corpus_route(corpus_id):
+    user, found = current_user(), shelf_of(corpus_id)
+    kind = request.args.get("format") or "json"
+    if kind not in samples.FORMATS:
+        raise AccountError(f"the format is one of {', '.join(samples.FORMATS)}")
+    rows = Sample.query.filter_by(corpus_id=found.id).order_by(Sample.created, Sample.id).all()
+    name = "".join(char if char.isalnum() or char in "-_" else "_" for char in found.name)[:60] or "corpus"
+    return Response(samples.export(found, rows, user, kind), mimetype=samples.FORMATS[kind],
+                    headers={"Content-Disposition": f'attachment; filename="{name}.{kind}"'})
 
 
 @blueprint.post("/forgot")

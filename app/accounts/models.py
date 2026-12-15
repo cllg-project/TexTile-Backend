@@ -98,3 +98,44 @@ class Search(db.Model):
 
     def json(self) -> dict:
         return {"id": self.id, "label": self.label, "url": self.url, "created": stamp(self.created)}
+
+
+class Shelf(db.Model):
+    __tablename__ = "account_corpus"
+
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey("account_user.id"), nullable=False, index=True)
+    name = db.Column(db.String, nullable=False)
+    note = db.Column(db.Text)
+    created = db.Column(db.DateTime, default=now)
+    updated = db.Column(db.DateTime, default=now)
+
+    def json(self, count: int = 0) -> dict:
+        return {"id": self.id, "name": self.name, "note": self.note or "", "created": stamp(self.created),
+                "updated": stamp(self.updated), "samples": count}
+
+
+class Sample(db.Model):
+    __tablename__ = "account_sample"
+
+    id = db.Column(db.Integer, primary_key=True)
+    corpus_id = db.Column(db.Integer, db.ForeignKey("account_corpus.id"), nullable=False, index=True)
+    user_id = db.Column(db.Integer, db.ForeignKey("account_user.id"), nullable=False, index=True)
+    text = db.Column(db.String, nullable=False)
+    ref = db.Column(db.String)
+    quote = db.Column(db.Text, nullable=False, default="")
+    html = db.Column(db.Text)
+    xml = db.Column(db.Text)
+    tokens = db.Column(JSON)
+    meta = db.Column(JSON)
+    comment = db.Column(db.Text)
+    origin = db.Column(db.String)
+    created = db.Column(db.DateTime, default=now)
+
+    def json(self, full: bool = True) -> dict:
+        out = {"id": self.id, "corpus": self.corpus_id, "text": self.text, "ref": self.ref or "", "quote": self.quote or "",
+               "comment": self.comment or "", "origin": self.origin or "", "meta": self.meta or {}, "created": stamp(self.created),
+               "tokens": len(self.tokens or [])}
+        if full:
+            out.update({"html": self.html or "", "xml": self.xml or "", "tokens": self.tokens or []})
+        return out
