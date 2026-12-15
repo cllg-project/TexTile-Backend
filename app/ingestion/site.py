@@ -1,12 +1,13 @@
 from collections import Counter
 from datetime import datetime, timezone
+from html import escape
 from typing import List, Optional
 
 from dapytains.app.database import db
 from flask import Blueprint, Response, jsonify, request
 
 from ..search_routes import hierarchy
-from . import assets, changes, config, counts
+from . import assets, changes, config, counts, styles
 from .models import Corpus, SiteEntry
 from .routes import admin, message
 from .texts import ORDER, parents_of, path_of, shape
@@ -104,9 +105,25 @@ def newest(items: List[dict]) -> List[dict]:
     return sorted(items, key=lambda item: (str(item.get("publishAt") or item.get("date") or ""), item.get("id") or 0), reverse=True)
 
 
+NEWS_TAGS = {"p", "br", "b", "strong", "i", "em", "u", "s", "a", "ul", "ol", "li", "h2", "h3", "h4", "blockquote", "code", "pre",
+             "hr", "img", "figure", "figcaption", "sub", "sup", "small", "span"}
+NEWS_ATTRIBUTES = {"href", "src", "alt", "title", "lang", "dir", "width", "height"}
+
+
+def as_html(parts) -> str:
+    if isinstance(parts, list):
+        return "".join(f"<p>{escape(str(part))}</p>" for part in parts if str(part).strip())
+    return styles.clean(str(parts or ""), NEWS_TAGS, NEWS_ATTRIBUTES)
+
+
+def with_html(item: dict) -> dict:
+    body = item.get("body") if isinstance(item.get("body"), dict) else {}
+    return {**item, "body": {lang: as_html(parts) for lang, parts in body.items()}}
+
+
 def published() -> List[dict]:
     moment = datetime.now(timezone.utc)
-    return newest([item for item in entry("news", []) if live(item, moment)])
+    return newest([with_html(item) for item in entry("news", []) if live(item, moment)])
 
 
 def texts(value) -> dict:
@@ -126,7 +143,8 @@ def clean_news(items) -> List[dict]:
             "id": raw["id"], "status": "draft" if raw.get("status") == "draft" else "published",
             "publishAt": str(raw.get("publishAt") or "")[:40], "date": str(raw.get("date") or "")[:10],
             "tag": texts(raw.get("tag")), "title": texts(raw.get("title")), "summary": texts(raw.get("summary")),
-            "body": {str(lang)[:8]: [str(part)[:20000] for part in parts][:200] for lang, parts in body.items() if isinstance(parts, list)},
+            "body": {str(lang)[:8]: as_html(parts if isinstance(parts, list) else str(parts)[:100000]) for lang, parts in body.items()
+                     if isinstance(parts, (list, str))},
         })
     return out
 
@@ -174,7 +192,7 @@ def news_route():
 @blueprint.get("/news/edit")
 @admin
 def news_edit_route():
-    return jsonify({"items": newest(entry("news", []))})
+    return jsonify({"items": newest([with_html(item) for item in entry("news", [])])})
 
 
 @blueprint.put("/news")

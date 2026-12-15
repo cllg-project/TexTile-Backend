@@ -1,3 +1,4 @@
+import html
 import re
 from typing import Dict, List, Optional, Tuple
 
@@ -281,3 +282,49 @@ def legend(text: str) -> str:
     if wrong:
         raise StyleError("not allowed in the conventions: " + ", ".join(sorted(set(wrong))))
     return "".join(part if isinstance(part, str) else lxml.html.tostring(part, encoding="unicode") for part in parts)
+
+
+DROP = {"script", "style", "iframe", "object", "embed", "form", "input", "button", "select", "textarea", "link", "meta", "base",
+        "template", "svg", "math", "head", "title", "noscript", "frame", "frameset", "applet", "audio", "video", "canvas"}
+
+
+def clean(text: str, tags: set, attributes: set, data: bool = False) -> str:
+    text = (text or "").strip()
+    if not text:
+        return ""
+    try:
+        parts = lxml.html.fragments_fromstring(text)
+    except (etree.ParserError, ValueError):
+        return html.escape(text)
+    box = lxml.html.Element("div")
+    for part in parts:
+        if isinstance(part, str):
+            if len(box):
+                box[-1].tail = (box[-1].tail or "") + part
+            else:
+                box.text = (box.text or "") + part
+        else:
+            box.append(part)
+    for element in list(box.iter()):
+        if element is box:
+            continue
+        if not isinstance(element.tag, str):
+            element.drop_tree()
+            continue
+        if element.tag in DROP:
+            element.drop_tree()
+            continue
+        if element.tag not in tags:
+            element.drop_tag()
+            continue
+        for name, value in list(element.attrib.items()):
+            kept = name in attributes or (data and name.startswith("data-"))
+            if name in ("href", "src") and not LINKS.match(value.strip()):
+                kept = False
+            if name.startswith("on") or not kept:
+                del element.attrib[name]
+        if element.tag == "a" and element.get("href", "").startswith("http"):
+            element.set("rel", "noopener noreferrer")
+            element.set("target", "_blank")
+    out = (box.text or "") + "".join(lxml.html.tostring(child, encoding="unicode") for child in box)
+    return out.strip()
