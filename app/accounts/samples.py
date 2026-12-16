@@ -110,11 +110,11 @@ def as_json(shelf: Shelf, rows: List[Sample], user: User, important: List[str]) 
 def as_csv(rows: List[Sample], sep: str = ",") -> str:
     out = io.StringIO()
     writer = csv.writer(out, delimiter=sep, lineterminator="\n")
-    writer.writerow(["sample", "text", "ref", "title", "author", "work", "edition", "corpus", "lang", "quote", "lemmas", "pos", "comment", "created"])
+    writer.writerow(["sample", "text", "ref", "title", "author", "work", "edition", "corpus", "lang", "quote", "lemmas", "pos", "comments", "created"])
     for row in rows:
         meta = row.meta or {}
         writer.writerow([row.id, row.text, row.ref or "", meta.get("title", ""), meta.get("author", ""), meta.get("work", ""), meta.get("edition", ""),
-                         meta.get("corpus", ""), meta.get("lang", ""), row.quote, lemmas_of(row), pos_of(row), row.comment or "",
+                         meta.get("corpus", ""), meta.get("lang", ""), row.quote, lemmas_of(row), pos_of(row), "\n\n".join(item.body for item in row.comments),
                          (row.created.isoformat() if row.created else "")])
     return out.getvalue()
 
@@ -138,8 +138,8 @@ def as_text(shelf: Shelf, rows: List[Sample]) -> str:
         head = ", ".join(part for part in [meta.get("author"), meta.get("title")] if part)
         out.append(f"{head} {row.ref or ''}".strip())
         out.append(row.quote)
-        if row.comment:
-            out.append("# " + row.comment)
+        for item in row.comments:
+            out.append("# " + item.body)
         out.append("")
     return "\n".join(out)
 
@@ -203,8 +203,8 @@ def as_xml(shelf: Shelf, rows: List[Sample], user: User) -> str:
             tagged = tei("ab", div, type="tokens")
             for token in row.tokens:
                 tei("w" if re.search(r"\w", token[0] or "") else "pc", tagged, token[0], lemma=token[1] or None, pos=token[2] or None)
-        if row.comment:
-            tei("note", div, row.comment, type="comment")
+        for item in row.comments:
+            tei("note", div, item.body, type="comment")
         if row.xml:
             passage = tei("div", div, type="passage")
             for child in passage_body(row.xml, f"s{row.id}"):

@@ -131,14 +131,29 @@ class Sample(db.Model):
     comment = db.Column(db.Text)
     origin = db.Column(db.String)
     created = db.Column(db.DateTime, default=now)
+    comments = db.relationship("Comment", order_by="Comment.id", lazy="selectin", cascade="all, delete-orphan")
 
     def json(self, full: bool = True) -> dict:
         out = {"id": self.id, "corpus": self.corpus_id, "text": self.text, "ref": self.ref or "", "quote": self.quote or "",
-               "comment": self.comment or "", "origin": self.origin or "", "meta": self.meta or {}, "created": stamp(self.created),
-               "tokens": len(self.tokens or [])}
+               "comments": [item.json() for item in self.comments], "origin": self.origin or "", "meta": self.meta or {},
+               "created": stamp(self.created), "tokens": len(self.tokens or [])}
         if full:
             out.update({"html": self.html or "", "xml": self.xml or "", "tokens": self.tokens or []})
         return out
+
+
+class Comment(db.Model):
+    __tablename__ = "account_comment"
+
+    id = db.Column(db.Integer, primary_key=True)
+    sample_id = db.Column(db.Integer, db.ForeignKey("account_sample.id"), nullable=False, index=True)
+    user_id = db.Column(db.Integer, db.ForeignKey("account_user.id"), nullable=False, index=True)
+    body = db.Column(db.Text, nullable=False, default="")
+    created = db.Column(db.DateTime, default=now)
+    updated = db.Column(db.DateTime, default=now)
+
+    def json(self) -> dict:
+        return {"id": self.id, "body": self.body, "created": stamp(self.created), "updated": stamp(self.updated)}
 
 
 class Word(db.Model):
