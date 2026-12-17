@@ -2,7 +2,7 @@ import os
 from collections import defaultdict
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Set
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 import requests
 from flask import Blueprint, jsonify, request
@@ -15,6 +15,7 @@ from .texts import parents_of, shape
 
 blueprint = Blueprint("audience", __name__, url_prefix="/audience")
 SHOWN = ("corpus", "collection", "group", "author")
+LOG_LIMIT = 300
 
 
 class AudienceError(Exception):
@@ -80,6 +81,14 @@ def target(url: str) -> Optional[tuple]:
     return None
 
 
+def key_of(snap, value: str) -> Optional[int]:
+    last = value.rstrip("/").rsplit("/", 1)[-1]
+    for found in (value, unquote(value), unquote(last)):
+        if found in snap.by_identifier:
+            return snap.by_identifier[found]
+    return None
+
+
 def lifted(snap, parents: Dict[int, List[int]], key: int, self_too: bool) -> Set[int]:
     out, todo = ({key} if self_too else set()), list(parents.get(key, []))
     while todo:
@@ -95,7 +104,7 @@ def counts(rows: list, snap, parents: Dict[int, List[int]]) -> Dict[int, list]:
     found: Dict[int, list] = defaultdict(lambda: [0, 0])
     for row in rows or []:
         hit = target(row.get("url") or "")
-        key = snap.by_identifier.get(hit[1]) if hit else None
+        key = key_of(snap, hit[1]) if hit else None
         if key is None:
             continue
         for item in lifted(snap, parents, key, hit[0] == "node"):
@@ -176,6 +185,16 @@ def audience_texts_route():
     return jsonify({"updated": answer["updated"], "refreshing": False, "texts": texts})
 
 
+def logged(days: int) -> Optional[dict]:
+    try:
+        rows = ask("Live.getLastVisitsDetails", fresh=True, period="range", date=f"last{days}", filter_limit=LOG_LIMIT, showColumns="actionDetails")["data"]
+    except AudienceError:
+        return None
+    rows = rows if isinstance(rows, list) else []
+    views = [step for visit in rows for step in visit.get("actionDetails") or [] if step.get("type") == "action"]
+    return {"visits": len(rows), "views": len(views), "pages": len({step.get("url") for step in views}), "more": len(rows) >= LOG_LIMIT}
+
+
 def diagnose(days: int = 30) -> dict:
     found = settings()
     if not found["api"]:
@@ -195,12 +214,17 @@ def diagnose(days: int = 30) -> dict:
         return {**out, "problem": "matomo", "message": str(error)}
     snap = hierarchy.snapshot()
     rows = rows if isinstance(rows, list) else []
-    hits = [hit for hit in (target(row.get("url") or "") for row in rows) if hit and hit[1] in snap.by_identifier]
+    hits = [hit for hit in (target(row.get("url") or "") for row in rows) if hit and key_of(snap, hit[1]) is not None]
+    log = logged(days)
     out.update({"visits": int((visits or {}).get("nb_visits") or 0) if isinstance(visits, dict) else 0,
-                "pages": len(rows), "matched": len(hits), "days": days,
+                "pages": len(rows), "matched": len(hits), "days": days, "log": log,
                 "examples": [row.get("url") or row.get("label") for row in rows[:3]]})
     if not out["visits"]:
         out["problem"] = "visits"
+    elif log and log["pages"] > len(rows):
+        out["problem"] = "archive"
+    elif log and log["visits"] and not log["views"]:
+        out["problem"] = "views"
     elif not hits:
         out["problem"] = "pages"
     return out
