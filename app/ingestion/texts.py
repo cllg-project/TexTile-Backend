@@ -918,6 +918,8 @@ def langs_of(found: Shape, urns: Iterable[str]) -> Counter:
 def browse_route():
     identifier = (request.args.get("id") or "").strip() or config.ROOT_ID
     within = (request.args.get("within") or "").strip()
+    q = (request.args.get("q") or "").strip()
+    letter = (request.args.get("letter") or "").strip().upper()
     start, limit = page_args()
     found = shape()
     snap = found.snap
@@ -936,6 +938,14 @@ def browse_route():
 
     kids = [(child, texts) for child in snap.children.get(key, []) if child in snap.nodes for texts in [own(child)] if texts]
     kids.sort(key=lambda pair: (ORDER.get(found.kinds.get(pair[0]), 9), fold(snap.nodes[pair[0]].title)))
+    size = len(kids)
+    letters = sorted({first_letter(snap.nodes[child].title) for child, _ in kids})
+    if letter:
+        kids = [pair for pair in kids if first_letter(snap.nodes[pair[0]].title) == letter]
+    if q:
+        words = [word for word in loose(q).split() if word]
+        own = lambda child: loose(" ".join([snap.nodes[child].title, snap.nodes[child].identifier, *found.alts.get(child, [])]))
+        kids = [pair for pair in kids if all(hit(word, own(pair[0])) for word in words)]
     children = []
     for child, texts in kids[start:start + limit]:
         other = snap.nodes[child]
@@ -970,7 +980,7 @@ def browse_route():
         "tokens": total,
         "meta": dublin(row), "path": path, "parents": parent_items(snap, found, parents_of(snap), key), "alts": found.alts.get(key, []),
         "children": children, "kinds": dict(kinds), "total": len(kids), "start": start, "limit": limit,
-        "more": start + limit < len(kids),
+        "more": start + limit < len(kids), "size": size, "letters": letters, "q": q, "letter": letter,
     }
     if key in found.bibl:
         out["biblissima"] = found.bibl[key]
