@@ -1062,7 +1062,7 @@ def also_in(identifier: str, chain: List[dict]) -> List[dict]:
 
 TEI = "{http://www.tei-c.org/ns/1.0}"
 NAMES = (f"{TEI}name", f"{TEI}persName", f"{TEI}orgName")
-HEADERS: "OrderedDict[tuple, List[dict]]" = OrderedDict()
+HEADERS: "OrderedDict[tuple, dict]" = OrderedDict()
 
 
 def words_of(element) -> str:
@@ -1078,28 +1078,48 @@ def role_of(resp) -> str:
     return " ".join("".join(parts).split()).strip(" ,;:")
 
 
-def responsibles(path: Optional[str]) -> List[dict]:
+def header_of(path: Optional[str]) -> dict:
     try:
         key = (path, os.path.getmtime(path))
     except (OSError, TypeError):
-        return []
+        return {"responsibles": [], "printed": []}
     if key in HEADERS:
         return HEADERS[key]
-    found = []
+    found = {"responsibles": [], "printed": []}
     try:
         for _, header in etree.iterparse(path, events=("end",), tag=f"{TEI}teiHeader"):
-            for stmt in header.iterfind(f"{TEI}fileDesc/{TEI}titleStmt/{TEI}respStmt"):
-                found.append(stmt)
-            for stmt in header.iterfind(f"{TEI}fileDesc/{TEI}editionStmt/{TEI}respStmt"):
-                found.append(stmt)
-            found = [item for item in (statement(stmt) for stmt in found[:12]) if item]
+            stmts = [*header.iterfind(f"{TEI}fileDesc/{TEI}titleStmt/{TEI}respStmt"), *header.iterfind(f"{TEI}fileDesc/{TEI}editionStmt/{TEI}respStmt")]
+            found["responsibles"] = [item for item in (statement(stmt) for stmt in stmts[:12]) if item]
+            bibls = header.iterfind(f"{TEI}fileDesc/{TEI}sourceDesc//*")
+            found["printed"] = [item for item in (printed_of(bibl) for bibl in bibls if bibl.tag in BIBLS) if item][:4]
             break
     except (etree.XMLSyntaxError, OSError):
-        found = []
+        pass
     HEADERS[key] = found
     while len(HEADERS) > 200:
         HEADERS.popitem(last=False)
     return found
+
+
+BIBLS = (f"{TEI}bibl", f"{TEI}biblStruct", f"{TEI}biblFull")
+SERIES = (f"{TEI}series", f"{TEI}seriesStmt")
+
+
+def printed_of(bibl) -> Optional[dict]:
+    if any(above.tag in BIBLS for above in bibl.iterancestors()):
+        return None
+    scopes = []
+    for scope in bibl.iter(f"{TEI}biblScope", f"{TEI}citedRange"):
+        value = words_of(scope) or "-".join(item for item in (scope.get("from"), scope.get("to")) if item)
+        if not value:
+            continue
+        above = scope.getparent()
+        series = words_of(above.find(f"{TEI}title")) if above.tag in SERIES and above.find(f"{TEI}title") is not None else ""
+        scopes.append({"unit": (scope.get("unit") or scope.get("type") or "").strip().lower(), "value": value, **({"series": series} if series else {})})
+    if not scopes:
+        return None
+    titles = [item for item in bibl.iter(f"{TEI}title") if not any(above.tag in SERIES for above in item.iterancestors())]
+    return {"title": words_of(titles[0]) if titles else "", "scopes": scopes[:12]}
 
 
 def statement(stmt) -> Optional[dict]:
@@ -1207,7 +1227,7 @@ def read_route():
             for key in [found.snap.by_identifier.get(value or "")] if key in found.bibl}
     return jsonify({
         **info, "verse": bool(source.get("verse")), "edition": source.get("edition") or {}, "biblissima": bibl,
-        "responsibles": responsibles(row.stored if row is not None else None),
+        **header_of(row.stored if row is not None else None),
         "toc": plan["toc"], "sections": [{key: value for key, value in item.items() if key != "chunks"} for item in sections.values()],
         "section": wanted, "prev": keys[at - 1] if at > 0 else None, "next": keys[at + 1] if 0 <= at < len(keys) - 1 else None,
         "lines": lines, "words": plan["words"], "collections": chain, "also": also_in(urn, chain),
