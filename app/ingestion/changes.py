@@ -281,44 +281,70 @@ def remove(identifier: str) -> None:
     log(identifier, "delete", "editor", target=parents[0] if parents else None, value={"value": collection.title}, scope=Scope())
 
 
-def tree(limit: int = 5000) -> dict:
+def tree_parts() -> tuple:
     rows = db.session.execute(select(Collection.id, Collection.identifier, Collection.title, Collection.resource)).all()
     nodes = {key: (identifier, title, bool(resource)) for key, identifier, title, resource in rows}
     children: Dict[int, List[int]] = {}
+    parents: Dict[int, List[int]] = {}
     for parent, child in db.session.execute(select(parent_child_association.c.parent_id, parent_child_association.c.child_id)):
         children.setdefault(parent, []).append(child)
+        parents.setdefault(child, []).append(parent)
+    root = next((key for key, value in nodes.items() if value[0] == config.ROOT_ID), None)
+    return nodes, children, parents, root
+
+
+def tree_order(nodes: dict, keys) -> List[int]:
+    return sorted(keys, key=lambda key: ((nodes[key][1] or "").lower(), nodes[key][0]))
+
+
+def tree_level(nodes: dict, children: dict, parents: dict, root: Optional[int], key: Optional[int]) -> List[int]:
+    if key is not None and key != root:
+        return tree_order(nodes, {child for child in children.get(key, []) if child in nodes and not nodes[child][2]})
+    top = {child for child in children.get(root, []) if child in nodes and not nodes[child][2]} if root is not None else set()
+    top |= {key for key, value in nodes.items() if not value[2] and key != root and not parents.get(key)}
+    return tree_order(nodes, top)
+
+
+def tree(parent: str = "", start: int = 0, limit: int = 200, upto: str = "") -> dict:
+    nodes, children, parents, root = tree_parts()
+    by_identifier = {value[0]: key for key, value in nodes.items()}
+    key = by_identifier.get(parent) if parent else None
+    if parent and (key is None or nodes[key][2]):
+        raise edits.EditError(f"unknown collection {parent}")
+    level = tree_level(nodes, children, parents, root, key)
+    wanted = by_identifier.get(upto)
+    if wanted in level:
+        limit = max(limit, level.index(wanted) + 1 - start)
     edited = set(db.session.scalars(select(Edit.collection_id).distinct())) | set(db.session.scalars(select(ParentEdit.child_id).distinct()))
     waiting = set(db.session.scalars(select(Change.node).where(Change.status == "pending").distinct()))
     mine = set(db.session.scalars(select(NodeSource.collection_id).distinct()))
-    order = lambda key: ((nodes[key][1] or "").lower(), nodes[key][0])
-    items, seen = [], set()
+    items = []
+    for child in level[start:start + limit]:
+        identifier, title, _ = nodes[child]
+        below = [other for other in children.get(child, []) if other in nodes]
+        items.append({"identifier": identifier, "title": title, "collections": sum(1 for other in below if not nodes[other][2]),
+                      "texts": sum(1 for other in below if nodes[other][2]), "edited": child in edited, "pending": identifier in waiting,
+                      "made": child not in mine and identifier != config.ROOT_ID})
+    count = sum(1 for value in nodes.values() if not value[2] and value[0] != config.ROOT_ID)
+    return {"parent": parent, "items": items, "total": len(level), "start": start, "limit": limit, "more": start + limit < len(level),
+            "count": count, "root": config.ROOT_ID}
 
-    def walk(key: int, depth: int) -> None:
-        if len(items) >= limit:
-            return
-        identifier, title, _ = nodes[key]
-        kids = [child for child in children.get(key, []) if child in nodes and not nodes[child][2]]
-        texts = sum(1 for child in children.get(key, []) if child in nodes and nodes[child][2])
-        items.append({"identifier": identifier, "title": title, "depth": depth, "collections": len(kids), "texts": texts,
-                      "edited": key in edited, "pending": identifier in waiting, "made": key not in mine and identifier != config.ROOT_ID})
-        for child in sorted(kids, key=order):
-            if child not in seen:
-                seen.add(child)
-                walk(child, depth + 1)
 
-    root = next((key for key, value in nodes.items() if value[0] == config.ROOT_ID), None)
-    if root is not None:
-        seen.add(root)
-        for child in sorted((child for child in children.get(root, []) if child in nodes and not nodes[child][2]), key=order):
-            if child not in seen:
-                seen.add(child)
-                walk(child, 0)
-    linked = {child for kids in children.values() for child in kids}
-    for key in sorted((key for key, value in nodes.items() if not value[2] and key not in linked and key != root), key=order):
-        if key not in seen:
-            seen.add(key)
-            walk(key, 0)
-    return {"items": items, "complete": len(items) < limit, "root": config.ROOT_ID}
+def tree_path(identifier: str) -> List[str]:
+    nodes, children, parents, root = tree_parts()
+    by_identifier = {value[0]: key for key, value in nodes.items()}
+    key = by_identifier.get(identifier)
+    if key is None:
+        raise edits.EditError(f"unknown node {identifier}")
+    path, seen = [], {key}
+    while True:
+        above = [other for other in tree_order(nodes, parents.get(key, [])) if other != root and other not in seen and not nodes[other][2]]
+        if not above:
+            break
+        key = above[0]
+        seen.add(key)
+        path.append(nodes[key][0])
+    return list(reversed(path))
 
 
 def change_json(row: Change, titles: Dict[str, str], found: Dict[int, dict]) -> dict:

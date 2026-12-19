@@ -351,7 +351,11 @@ def remove_node_route():
 @blueprint.get("/tree")
 @admin
 def tree_route():
-    return jsonify(changes.tree())
+    if request.args.get("path"):
+        return jsonify({"path": changes.tree_path(request.args["path"])})
+    start = max(0, request.args.get("start", 0, type=int))
+    limit = min(500, max(1, request.args.get("limit", 200, type=int)))
+    return jsonify(changes.tree(request.args.get("parent", ""), start, limit, request.args.get("with", "")))
 
 
 @blueprint.get("/changes")
