@@ -1326,6 +1326,8 @@ def generation() -> str:
 
 
 def scope_filter(scope: str) -> List[dict]:
+    if scope.startswith("lang:"):
+        return [{"term": {"lang": scope[5:]}}]
     texts = scope_texts([scope]) if scope else None
     return [] if texts is None else [{"terms": {"text_urn": sorted(texts)}}]
 

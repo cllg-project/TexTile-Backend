@@ -541,6 +541,22 @@ def save_stopwords_route(lang):
     return jsonify(stopwords.listing(corpus_langs()))
 
 
+@blueprint.get("/stopwords/<lang>/frequent")
+@admin
+def frequent_stopwords_route(lang):
+    from . import counts
+
+    size = min(200, max(1, request.args.get("size", 50, type=int)))
+    found = counts.stats("lang:" + lang)
+    if found.get("pending"):
+        return jsonify({"lang": lang, "pending": True, "words": found.get("words") or 0}), 202
+    if found.get("failed"):
+        return message(found["failed"], 500)
+    top = counts.unstopped(found, set(), size)
+    return jsonify({"lang": lang, "forms": top["tokenTop"], "lemmas": top["lemmaTop"], "tokens": found.get("tokens") or 0,
+                    "texts": found.get("texts") or 0, "stale": bool(found.get("stale"))})
+
+
 @blueprint.post("/stopwords/apply")
 @admin
 def apply_stopwords_route():
