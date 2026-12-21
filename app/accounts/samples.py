@@ -16,7 +16,9 @@ HTML_TAGS = {"span", "a", "i", "b", "em", "strong", "q", "cite", "sup", "sub", "
              "del", "ins", "s", "u", "mark", "small", "aside", "blockquote"}
 HTML_ATTRIBUTES = {"class", "lang", "title", "dir"}
 MAX_XML = 400000
-FORMATS = {"json": "application/json", "xml": "application/xml", "csv": "text/csv", "tsv": "text/tab-separated-values", "txt": "text/plain"}
+FORMATS = {"json": "application/json", "xml": "application/xml", "csv": "text/csv", "tsv": "text/tab-separated-values", "txt": "text/plain",
+           "annotations": "text/csv"}
+FILES = {"annotations": "-annotations.csv"}
 
 
 class SampleError(ValueError):
@@ -101,21 +103,53 @@ def pos_of(sample: Sample) -> str:
     return " ".join(row[2] or "_" for row in sample.tokens or [] if re.search(r"\w", row[0] or ""))
 
 
+def w3c(row: Sample, item) -> dict:
+    body = [{"type": "TextualBody", "purpose": "tagging", "value": tag} for tag in item.tags or []]
+    if item.body:
+        body.append({"type": "TextualBody", "purpose": "commenting", "value": item.body, "format": "text/plain"})
+    quote = row.quote or ""
+    return {"@context": "http://www.w3.org/ns/anno.jsonld", "id": f"sample-{row.id}-{item.uid}", "type": "Annotation",
+            "created": item.created.isoformat() if item.created else None, "modified": item.updated.isoformat() if item.updated else None, "body": body,
+            "target": {"source": f"{row.text}#{row.ref}" if row.ref else row.text, "selector": [
+                {"type": "TextQuoteSelector", "exact": item.quote, "prefix": quote[max(0, item.start - 32):item.start], "suffix": quote[item.end:item.end + 32]},
+                {"type": "TextPositionSelector", "start": item.start, "end": item.end}]}}
+
+
 def as_json(shelf: Shelf, rows: List[Sample], user: User, important: List[str]) -> str:
     return json.dumps({"corpus": {**shelf.json(len(rows)), "by": user.name, "exported": stamp()}, "important": important,
-                       "samples": [{**row.json(), "lemmas": lemmas_of(row), "pos": pos_of(row)} for row in rows]},
+                       "samples": [{**row.json(), "lemmas": lemmas_of(row), "pos": pos_of(row), "annotations": [w3c(row, item) for item in row.annotations]}
+                                   for row in rows]},
                       ensure_ascii=False, indent=2)
+
+
+def note_line(item) -> str:
+    tags = f" [{', '.join(item.tags)}]" if item.tags else ""
+    return f"{item.quote}{tags}{' ' + item.body if item.body else ''}"
 
 
 def as_csv(rows: List[Sample], sep: str = ",") -> str:
     out = io.StringIO()
     writer = csv.writer(out, delimiter=sep, lineterminator="\n")
-    writer.writerow(["sample", "text", "ref", "title", "author", "work", "edition", "corpus", "lang", "quote", "lemmas", "pos", "comments", "created"])
+    writer.writerow(["sample", "text", "ref", "title", "author", "work", "edition", "corpus", "lang", "quote", "lemmas", "pos", "comments", "annotations",
+                     "created"])
     for row in rows:
         meta = row.meta or {}
         writer.writerow([row.id, row.text, row.ref or "", meta.get("title", ""), meta.get("author", ""), meta.get("work", ""), meta.get("edition", ""),
                          meta.get("corpus", ""), meta.get("lang", ""), row.quote, lemmas_of(row), pos_of(row), "\n\n".join(item.body for item in row.comments),
-                         (row.created.isoformat() if row.created else "")])
+                         "\n".join(note_line(item) for item in row.annotations), (row.created.isoformat() if row.created else "")])
+    return out.getvalue()
+
+
+def as_annotations(rows: List[Sample]) -> str:
+    out = io.StringIO()
+    writer = csv.writer(out, lineterminator="\n")
+    writer.writerow(["sample", "text", "ref", "title", "author", "lang", "annotated", "tags", "comment", "start", "end", "before", "after", "created"])
+    for row in rows:
+        meta, quote = row.meta or {}, row.quote or ""
+        for item in row.annotations:
+            writer.writerow([row.id, row.text, row.ref or "", meta.get("title", ""), meta.get("author", ""), meta.get("lang", ""), item.quote,
+                             "; ".join(item.tags or []), item.body or "", item.start, item.end, " ".join(quote[max(0, item.start - 60):item.start].split()),
+                             " ".join(quote[item.end:item.end + 60].split()), (item.created.isoformat() if item.created else "")])
     return out.getvalue()
 
 
@@ -140,6 +174,8 @@ def as_text(shelf: Shelf, rows: List[Sample]) -> str:
         out.append(row.quote)
         for item in row.comments:
             out.append("# " + item.body)
+        for item in row.annotations:
+            out.append("@ " + note_line(item))
         out.append("")
     return "\n".join(out)
 
@@ -205,6 +241,13 @@ def as_xml(shelf: Shelf, rows: List[Sample], user: User) -> str:
                 tei("w" if re.search(r"\w", token[0] or "") else "pc", tagged, token[0], lemma=token[1] or None, pos=token[2] or None)
         for item in row.comments:
             tei("note", div, item.body, type="comment")
+        for item in row.annotations:
+            note = tei("note", div, type="annotation", n=f"{item.start}-{item.end}")
+            tei("quote", note, item.quote)
+            for tag in item.tags or []:
+                tei("term", note, tag)
+            if item.body:
+                tei("p", note, item.body)
         if row.xml:
             passage = tei("div", div, type="passage")
             for child in passage_body(row.xml, f"s{row.id}"):
@@ -221,4 +264,6 @@ def export(shelf: Shelf, rows: List[Sample], user: User, important: List[str], k
         return as_tsv(rows)
     if kind == "txt":
         return as_text(shelf, rows)
+    if kind == "annotations":
+        return "\ufeff" + as_annotations(rows)
     return as_json(shelf, rows, user, important)

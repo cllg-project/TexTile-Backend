@@ -132,10 +132,12 @@ class Sample(db.Model):
     origin = db.Column(db.String)
     created = db.Column(db.DateTime, default=now)
     comments = db.relationship("Comment", order_by="Comment.id", lazy="selectin", cascade="all, delete-orphan")
+    annotations = db.relationship("Annotation", order_by="Annotation.start", lazy="selectin", cascade="all, delete-orphan")
 
     def json(self, full: bool = True) -> dict:
         out = {"id": self.id, "corpus": self.corpus_id, "text": self.text, "ref": self.ref or "", "quote": self.quote or "",
-               "comments": [item.json() for item in self.comments], "origin": self.origin or "", "meta": self.meta or {},
+               "comments": [item.json() for item in self.comments], "annotations": [item.json() for item in self.annotations],
+               "origin": self.origin or "", "meta": self.meta or {},
                "created": stamp(self.created), "tokens": len(self.tokens or [])}
         if full:
             out.update({"html": self.html or "", "xml": self.xml or "", "tokens": self.tokens or []})
@@ -154,6 +156,26 @@ class Comment(db.Model):
 
     def json(self) -> dict:
         return {"id": self.id, "body": self.body, "created": stamp(self.created), "updated": stamp(self.updated)}
+
+
+class Annotation(db.Model):
+    __tablename__ = "account_annotation"
+
+    id = db.Column(db.Integer, primary_key=True)
+    sample_id = db.Column(db.Integer, db.ForeignKey("account_sample.id"), nullable=False, index=True)
+    user_id = db.Column(db.Integer, db.ForeignKey("account_user.id"), nullable=False, index=True)
+    uid = db.Column(db.String, nullable=False)
+    start = db.Column(db.Integer, nullable=False)
+    end = db.Column(db.Integer, nullable=False)
+    quote = db.Column(db.Text, nullable=False, default="")
+    tags = db.Column(JSON)
+    body = db.Column(db.Text)
+    created = db.Column(db.DateTime, default=now)
+    updated = db.Column(db.DateTime, default=now)
+
+    def json(self) -> dict:
+        return {"id": self.id, "uid": self.uid, "start": self.start, "end": self.end, "quote": self.quote, "tags": self.tags or [],
+                "comment": self.body or "", "created": stamp(self.created), "updated": stamp(self.updated)}
 
 
 class Word(db.Model):

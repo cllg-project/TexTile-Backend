@@ -8,7 +8,7 @@ from dapytains.app.database import db
 from ..ingestion.styles import clean
 from . import auth, mail, samples
 from .auth import AccountError, can, current_session, current_user, needs, signed_in
-from .models import Comment, Invite, Item, Sample, Search, Session, Shelf, User, Word, now
+from .models import Annotation, Comment, Invite, Item, Sample, Search, Session, Shelf, User, Word, now
 
 blueprint = Blueprint("accounts", __name__, url_prefix="/auth")
 KINDS = ("passage", "work", "text", "collection")
@@ -17,6 +17,8 @@ MAX_SHELVES = 300
 MAX_SAMPLES = 5000
 MAX_WORDS = 500
 MAX_COMMENTS = 100
+MAX_ANNOTATIONS = 500
+MAX_TAGS = 20
 
 
 def site_url() -> str:
@@ -106,7 +108,7 @@ def delete_me_route():
 
 
 def remove_user(user: User) -> None:
-    for model in (Session, Item, Search, Comment, Sample, Shelf, Word):
+    for model in (Session, Item, Search, Comment, Annotation, Sample, Shelf, Word):
         model.query.filter_by(user_id=user.id).delete()
     Invite.query.filter_by(by_id=user.id).update({"by_id": None})
     db.session.delete(user)
@@ -281,7 +283,8 @@ def save_corpus_route(corpus_id):
 @signed_in
 def remove_corpus_route(corpus_id):
     found = shelf_of(corpus_id)
-    Comment.query.filter(Comment.sample_id.in_(select(Sample.id).where(Sample.corpus_id == found.id))).delete(synchronize_session=False)
+    for model in (Comment, Annotation):
+        model.query.filter(model.sample_id.in_(select(Sample.id).where(Sample.corpus_id == found.id))).delete(synchronize_session=False)
     Sample.query.filter_by(corpus_id=found.id).delete()
     db.session.delete(found)
     db.session.commit()
@@ -386,6 +389,88 @@ def remove_comment_route(sample_id, comment_id):
     return jsonify({"ok": True})
 
 
+def annotation_of(sample_id: int, annotation_id: int) -> Annotation:
+    found = Annotation.query.filter_by(id=annotation_id, sample_id=sample_id, user_id=current_user().id).first()
+    if found is None:
+        raise AccountError("unknown annotation", 404)
+    return found
+
+
+def tags_of(data: dict) -> list:
+    found = data.get("tags") or []
+    if not isinstance(found, list):
+        raise AccountError("the tags must be a list")
+    tags = list(dict.fromkeys(" ".join(str(tag).split())[:60] for tag in found if str(tag).strip()))
+    if len(tags) > MAX_TAGS:
+        raise AccountError(f"at most {MAX_TAGS} tags on an annotation")
+    return tags
+
+
+def fill_annotation(found: Annotation, row: Sample, data: dict) -> None:
+    if "start" in data or "end" in data or found.uid is None:
+        try:
+            start, end = int(data.get("start")), int(data.get("end"))
+        except (TypeError, ValueError):
+            raise AccountError("an annotation needs a start and an end")
+        if not 0 <= start < end <= len(row.quote or ""):
+            raise AccountError("the annotation is outside the passage")
+        found.start, found.end, found.quote = start, end, row.quote[start:end]
+    if "tags" in data:
+        found.tags = tags_of(data)
+    if "comment" in data:
+        found.body = str(data.get("comment") or "").strip()[:5000] or None
+    found.updated = now()
+
+
+@blueprint.get("/me/tags")
+@signed_in
+def tags_route():
+    counts = {}
+    for tags, in db.session.query(Annotation.tags).filter(Annotation.user_id == current_user().id):
+        for tag in tags or []:
+            counts[tag] = counts.get(tag, 0) + 1
+    return jsonify({"tags": [{"tag": tag, "n": n} for tag, n in sorted(counts.items(), key=lambda item: (-item[1], item[0].lower()))]})
+
+
+@blueprint.post("/me/samples/<int:sample_id>/annotations")
+@signed_in
+def add_annotation_route(sample_id):
+    row, data = sample_of(sample_id), body()
+    if len(row.annotations) >= MAX_ANNOTATIONS:
+        raise AccountError(f"at most {MAX_ANNOTATIONS} annotations on a sample")
+    uid = text(data, "uid", 80) or os.urandom(8).hex()
+    found = next((item for item in row.annotations if item.uid == uid), None)
+    if found is None:
+        found = Annotation(sample_id=row.id, user_id=row.user_id, uid=None, created=now())
+    fill_annotation(found, row, data)
+    found.uid = uid
+    if found.id is None:
+        row.annotations.append(found)
+    touch(row)
+    db.session.commit()
+    return jsonify(found.json())
+
+
+@blueprint.put("/me/samples/<int:sample_id>/annotations/<int:annotation_id>")
+@signed_in
+def save_annotation_route(sample_id, annotation_id):
+    found = annotation_of(sample_id, annotation_id)
+    row = sample_of(sample_id)
+    fill_annotation(found, row, body())
+    touch(row)
+    db.session.commit()
+    return jsonify(found.json())
+
+
+@blueprint.delete("/me/samples/<int:sample_id>/annotations/<int:annotation_id>")
+@signed_in
+def remove_annotation_route(sample_id, annotation_id):
+    db.session.delete(annotation_of(sample_id, annotation_id))
+    touch(sample_of(sample_id))
+    db.session.commit()
+    return jsonify({"ok": True})
+
+
 @blueprint.get("/me/corpora/<int:corpus_id>/export")
 @signed_in
 def export_corpus_route(corpus_id):
@@ -397,7 +482,7 @@ def export_corpus_route(corpus_id):
     important = [row.word for row in Word.query.filter_by(user_id=user.id).order_by(Word.word)]
     name = "".join(char if char.isalnum() or char in "-_" else "_" for char in found.name)[:60] or "corpus"
     return Response(samples.export(found, rows, user, important, kind), mimetype=samples.FORMATS[kind],
-                    headers={"Content-Disposition": f'attachment; filename="{name}.{kind}"'})
+                    headers={"Content-Disposition": f'attachment; filename="{name}{samples.FILES.get(kind, "." + kind)}"'})
 
 
 @blueprint.get("/me/words")
